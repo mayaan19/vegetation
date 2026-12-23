@@ -21,6 +21,7 @@ export function sanitizeConfig(source: unknown): EngineConfig {
   const d = DEFAULT_CONFIG;
   c.seed = Math.floor(num(c.seed, d.seed, 0, 2 ** 31));
   if (!has(BIOMES, c.biome)) c.biome = d.biome;
+  if (c.performance.profile !== "performance") c.performance.profile = "quality";
 
   for (const p of PARAMETERS) {
     if (p.perSpecies) continue;

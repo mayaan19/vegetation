@@ -23,6 +23,8 @@ export function createSharedUniforms() {
     /** tree, grass, leaf */
     uFlex: { value: new THREE.Vector4(1, 1, 1, 0) },
     uWindZones: { value: [v4(), v4(), v4(), v4()] },
+    /** Zones in use; the shader loop ends here, so a world without zones pays nothing for them. */
+    uWindZoneCount: { value: 0 },
     uNoise: { value: blank() as THREE.Texture },
     // Atmosphere
     uSunDir: { value: new THREE.Vector3(0.5, 0.6, 0.5) },

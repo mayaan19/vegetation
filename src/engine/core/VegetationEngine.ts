@@ -18,22 +18,27 @@ import {
   createRockMaterial,
   createWoodDepthMaterial,
   leafUniforms,
+  type FadeUniform,
   makeFade,
 } from "../materials/VegetationMaterials";
-import { type Impostor, ImpostorBaker, createImpostorMaterial } from "../rendering/ImpostorBaker";
-import { type CullState, InstancePool, type PoolLevel, type PoolPart, type PoolShadow } from "../rendering/InstancePool";
+import { BakeStage } from "../rendering/BakeStage";
+import { type CardKind, CardPool } from "../rendering/CardPool";
+import { type MeshBounds, boundsOf, toGeometry } from "../rendering/gpu";
+import { ELEVATIONS, type Impostor, ImpostorBaker, VIEWS, createImpostorMaterial } from "../rendering/ImpostorBaker";
+import { type CullState, FLOOR_REACH, InstancePool, type PoolLevel, type PoolPart, type PoolShadow, type Reach } from "../rendering/InstancePool";
 import { PostPipeline } from "../rendering/PostPipeline";
+import { SheetArray } from "../rendering/SheetArray";
 import type { HeightmapSource, TerrainData } from "../terrain/TerrainGenerator";
 import { TerrainRenderer } from "../terrain/TerrainRenderer";
 import { TerrainSampler } from "../terrain/TerrainSampler";
 import { GrassRenderer } from "../vegetation/grass/GrassRenderer";
-import { type LeafAtlas, bakeLeafAtlas } from "../vegetation/leaves/LeafAtlas";
+import { type LeafAtlas, LeafAtlasBaker } from "../vegetation/leaves/LeafAtlas";
 import { LEAVES } from "../vegetation/leaves/LeafLibrary";
 import { PLANTS } from "../vegetation/plants/PlantSpecies";
 import type { TreeVariant } from "../vegetation/trees/TreeGenerator";
 import { TREES } from "../vegetation/trees/TreeSpecies";
 import { type BiomeId, type EngineConfig, type Scope, type Zone, cloneConfig, treeParamsFor } from "./Config";
-import type { GeometryData } from "./MeshBuilder";
+import type { Task } from "./ProceduralGenerator";
 import { WorkerPool } from "./WorkerPool";
 
 export interface EngineStats {
@@ -58,7 +63,11 @@ export interface EngineEvents {
 
 interface TreeAsset {
   key: string;
-  variant: TreeVariant;
+  variant: Pick<TreeVariant, "species" | "variant" | "height" | "radius" | "trunkRadius">;
+  /** Regenerates the vertex data, which lives only on the GPU after upload. */
+  recipe: Task & { type: "tree" };
+  bounds: MeshBounds;
+  vineBounds: MeshBounds;
   geometries: { wood: THREE.BufferGeometry; leaves: THREE.BufferGeometry | null }[];
   vine: THREE.BufferGeometry | null;
   impostor: Impostor;
@@ -69,7 +78,26 @@ interface TreeAsset {
 interface PlantAsset {
   key: string;
   geometries: [THREE.BufferGeometry, THREE.BufferGeometry];
+  recipe: Task & { type: "plant" };
+  bounds: MeshBounds;
   size: { radius: number; height: number };
+}
+
+type SheetSize = "tall" | "low";
+/** Pixels per impostor view. Shrubs and saplings turn into cards far closer and need fewer. */
+const CARD_CELL: Record<SheetSize, number> = { tall: 256, low: 96 };
+const isLow = (id: string) => !!TREES[id].shrub || id === "sapling";
+const sheetSize = (id: string): SheetSize => (isLow(id) ? "low" : "tall");
+
+/** Mesh, simplified mesh and card distances of a tree. */
+function treeReach(id: string): Reach[] {
+  const low = isLow(id);
+  const [a, b, c] = low ? [15, 42, 170] : TREES[id].habit === "palm" ? [34, 80, 3000] : [27, 74, 3000];
+  return [
+    { far: a, band: a * 0.14, scale: "lod" },
+    { far: b, band: b * 0.11, scale: "lod" },
+    { far: c, band: low ? 40 : 200, scale: "render" },
+  ];
 }
 
 export const VIEWPOINTS: Viewpoint[] = [
@@ -79,18 +107,6 @@ export const VIEWPOINTS: Viewpoint[] = [
   { id: "interior", name: "Under the canopy", eye: [58, -34, 1.7], look: [84, -56, 4.5], fov: 50 },
   { id: "overlook", name: "Overlook", eye: [-30, 74, 26], look: [14, -40, 0], fov: 46 },
 ];
-
-const toGeometry = (d: GeometryData): THREE.BufferGeometry => {
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(d.position, 3));
-  g.setAttribute("normal", new THREE.BufferAttribute(d.normal, 4, true));
-  g.setAttribute("uv", new THREE.BufferAttribute(d.uv, 2));
-  g.setAttribute("aWind", new THREE.BufferAttribute(d.wind, 4, true));
-  g.setAttribute("aData", new THREE.BufferAttribute(d.data, 4, true));
-  if (d.color) g.setAttribute("aColor", new THREE.BufferAttribute(d.color, 4, true));
-  g.setIndex(new THREE.BufferAttribute(d.index, 1));
-  return g;
-};
 
 const nextFrame = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -116,12 +132,22 @@ export class VegetationEngine {
   private grass: GrassRenderer;
   private groundArrays: SurfaceArrays;
   private barkArrays: SurfaceArrays;
+  private stage: BakeStage;
   private impostors: ImpostorBaker;
+  private leafBaker: LeafAtlasBaker;
   private atlases = new Map<string, LeafAtlas>();
   private traits = new Map<string, { value: THREE.Vector4 }>();
   private trees = new Map<string, TreeAsset>();
   private plants = new Map<string, PlantAsset>();
   private pools: InstancePool[] = [];
+  private cards: CardPool[] = [];
+  /** Impostor sheets on screen, and those a rebuild in progress is filling. */
+  private sheets: Record<SheetSize, SheetArray | null> = { tall: null, low: null };
+  private nextSheets: Record<SheetSize, SheetArray | null> = { tall: null, low: null };
+  /** Every variant of a species shares its materials; only meshes and impostor sheets differ. */
+  private materials = new Map<string, { material: THREE.Material; fade: FadeUniform }>();
+  /** Trees being grown ahead of the layout that will ask for them. */
+  private ahead = new Map<string, Promise<TreeVariant>>();
   private poolGroup = new THREE.Group();
   private quad = new THREE.PlaneGeometry(2, 2);
   private depth: { wood: THREE.MeshDepthMaterial; plant: THREE.MeshDepthMaterial };
@@ -154,7 +180,7 @@ export class VegetationEngine {
     private events: EngineEvents = {},
   ) {
     this.config = cloneConfig(config);
-    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance", stencil: false });
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance", stencil: false, depth: false });
     const r = this.renderer;
     r.outputColorSpace = THREE.LinearSRGBColorSpace;
     r.toneMapping = THREE.NoToneMapping;
@@ -178,11 +204,15 @@ export class VegetationEngine {
     this.water = new Water(this.shared);
     this.post = new PostPipeline(r);
     this.terrain = new TerrainRenderer(this.shared, this.groundArrays);
-    this.grass = new GrassRenderer(this.shared);
-    this.impostors = new ImpostorBaker(r, this.shared);
+    this.grass = new GrassRenderer(this.shared, r);
+    this.stage = new BakeStage(r);
+    this.impostors = new ImpostorBaker(r, this.shared, this.stage);
+    this.leafBaker = new LeafAtlasBaker(r, this.stage);
+    this.atmosphere.attach(r);
     this.depth = { wood: createWoodDepthMaterial(this.shared), plant: createPlantDepthMaterial(this.shared) };
     this.scene.add(this.atmosphere.group, this.terrain.group, this.grass.group, this.poolGroup, this.water.mesh);
     this.controls = new CameraController(this.camera, canvas);
+    canvas.addEventListener("webglcontextlost", this.lost);
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(container);
     this.applyLive();
@@ -320,6 +350,10 @@ export class VegetationEngine {
     return { x: Math.round(p.x * 10) / 10, z: Math.round(p.z * 10) / 10, radius, strength };
   }
 
+  private lost = () => {
+    if (this.running) this.events.onError?.("The graphics driver was reset. Reload the page to continue.");
+  };
+
   /** Exports the detailed mesh of one generated individual as binary glTF. */
   async exportSpecies(id: string): Promise<Blob> {
     const { GLTFExporter } = await import("three/addons/exporters/GLTFExporter.js");
@@ -349,14 +383,16 @@ export class VegetationEngine {
       out.setIndex(g.index);
       return out;
     };
-    const tree = [...this.trees.values()].find((t) => t.variant.species === id);
-    const plant = [...this.plants.entries()].find(([k]) => k.startsWith(`${id}:`))?.[1];
+    const treeAsset = [...this.trees.values()].find((t) => t.variant.species === id);
+    const plantAsset = [...this.plants.entries()].find(([k]) => k.startsWith(`${id}:`))?.[1];
+    const tree = treeAsset ? (await this.workers.run(treeAsset.recipe)).lods[0] : null;
+    const plant = plantAsset ? (await this.workers.run(plantAsset.recipe)).lods[0] : null;
     if (tree) {
       const spec = TREES[id];
-      const wood = new THREE.Mesh(plain(tree.geometries[0].wood), new THREE.MeshStandardMaterial({ color: new THREE.Color(...spec.barkColor), roughness: 0.95 }));
+      const wood = new THREE.Mesh(plain(toGeometry(tree.wood, true)), new THREE.MeshStandardMaterial({ color: new THREE.Color(...spec.barkColor), roughness: 0.95 }));
       wood.name = "wood";
       root.add(wood);
-      const leaves = tree.geometries[0].leaves;
+      const leaves = tree.leaves ? toGeometry(tree.leaves, true) : null;
       if (leaves && spec.leaf) {
         const map = this.atlasImage(spec.leaf);
         const mesh = new THREE.Mesh(plain(leaves), new THREE.MeshStandardMaterial({ map, alphaTest: 0.45, side: THREE.DoubleSide, roughness: 0.75 }));
@@ -364,7 +400,7 @@ export class VegetationEngine {
         root.add(mesh);
       }
     } else if (plant) {
-      const g = plant.geometries[0];
+      const g = toGeometry(plant, true);
       const color = g.getAttribute("aColor");
       root.add(new THREE.Mesh(plain(g, color), new THREE.MeshStandardMaterial({ vertexColors: !!color, color: color ? 0xffffff : 0x8a857a, side: THREE.DoubleSide, roughness: 0.85 })));
     } else throw new Error(`${id} has not been generated in this scene.`);
@@ -380,6 +416,7 @@ export class VegetationEngine {
   dispose() {
     this.running = false;
     this.build++;
+    this.renderer.domElement.removeEventListener("webglcontextlost", this.lost);
     clearTimeout(this.timer);
     cancelAnimationFrame(this.frame);
     this.observer.disconnect();
@@ -387,8 +424,12 @@ export class VegetationEngine {
     this.workers.dispose();
     this.clearPools();
     for (const a of this.trees.values()) this.disposeTree(a);
+    for (const s of new Set([...Object.values(this.sheets), ...Object.values(this.nextSheets)])) s?.dispose();
     for (const p of this.plants.values()) p.geometries.forEach((g) => g.dispose());
     for (const a of this.atlases.values()) a.dispose();
+    this.impostors.dispose();
+    this.leafBaker.dispose();
+    this.stage.dispose();
     this.grass.dispose();
     this.terrain.dispose();
     this.water.dispose();
@@ -421,7 +462,9 @@ export class VegetationEngine {
     u.uSoilTint.value.set(m.soilTint);
     u.uGrassTint.value.set(m.grassTint);
     for (const [id, t] of this.traits) t.value.w = TREES[id].hue + treeParamsFor(c, id).leafHue * 0.35;
+    for (const pool of this.cards) pool.refresh();
     this.wind.configure(c);
+    this.grass.thrifty = c.performance.profile === "performance";
     this.grass.configure(c, biome);
     this.atmosphere.configure(c, this.terrainData?.minHeight ?? 0);
     this.atmosphere.configureShadows(c.lighting.shadowQuality, c.performance.shadowDistance);
@@ -482,12 +525,17 @@ export class VegetationEngine {
     try {
       if (this.terrainDirty || !this.terrainData) {
         this.progress(config.terrain.erosion > 0 ? "Eroding the landscape" : "Shaping the landscape", 0.04);
-        const data = await this.workers.run({ type: "terrain", config, source: this.heightmap });
+        const terrain = this.workers.run({ type: "terrain", config, source: this.heightmap }, true);
+        if (!this.cleared) this.growAhead(config);
+        const data = await terrain;
         if (stale()) return;
         this.terrainDirty = false;
         this.terrainData = data;
         this.terrain.setTerrain(data, config);
+        // Only the renderer needed the horizon ring; it would otherwise be cloned to a worker with every layout.
+        data.backdrop = { positions: new Float32Array(0), forest: new Float32Array(0), index: new Uint32Array(0) };
         this.sampler = new TerrainSampler(data);
+        this.grass.setGround(this.sampler, new Uint8Array(data.nx * data.nz * 4));
         this.water.setLevel(data.waterLevel, data.width, data.depth, config.terrain.water > 0);
         this.atmosphere.configure(config, data.minHeight);
         if (this.first) {
@@ -497,7 +545,7 @@ export class VegetationEngine {
       }
       if (!this.cleared) {
         this.progress("Reading soil, slope and shade", 0.16);
-        const result = await this.workers.run({ type: "distribute", config, terrain: this.terrainData! });
+        const result = await this.workers.run({ type: "distribute", config, terrain: this.terrainData! }, true);
         if (stale()) return;
         await this.grow(result, config, stale);
         if (stale()) return;
@@ -520,6 +568,30 @@ export class VegetationEngine {
     this.events.onProgress?.(label, value);
   }
 
+  /**
+   * Starts growing the biome's trees while the terrain erodes. Which individuals a layout will use is
+   * known in advance; a wrong guess costs only idle worker time.
+   */
+  private growAhead(config: EngineConfig) {
+    if (!this.workers.parallel || config.trees.density <= 0) return;
+    const chosen = config.trees.species;
+    const species = chosen === "all" ? BIOMES[config.biome].trees.map(([id]) => id) : [chosen];
+    for (const id of species) {
+      if (!TREES[id]) continue;
+      for (let variant = 0; variant < config.trees.variants; variant++) {
+        const key = this.treeKey(id, variant, config);
+        if (this.trees.has(key) || this.ahead.has(key)) continue;
+        const job = this.workers.run(this.treeTask(id, variant, config));
+        job.catch(() => this.ahead.delete(key));
+        this.ahead.set(key, job);
+      }
+    }
+  }
+
+  private treeTask(species: string, variant: number, config: EngineConfig): Task & { type: "tree" } {
+    return { type: "tree", species, variant, seed: config.seed, params: treeParamsFor(config, species) };
+  }
+
   private async grow(result: Distribution, config: EngineConfig, stale: () => boolean) {
     // Resolve which meshes this layout needs and reuse everything already grown.
     const treeJobs = new Map<string, InstanceGroup>();
@@ -529,6 +601,7 @@ export class VegetationEngine {
       if (g.kind === "plant") plantJobs.set(key, g);
       else treeJobs.set(key, g);
     }
+    this.prepareSheets([...treeJobs.keys()], treeJobs);
     const missing = [
       ...[...treeJobs].filter(([k]) => !this.trees.has(k)).map(([key, g]) => ({ key, g, tree: true })),
       ...[...plantJobs].filter(([k]) => !this.plants.has(k)).map(([key, g]) => ({ key, g, tree: false })),
@@ -537,37 +610,49 @@ export class VegetationEngine {
     await Promise.all(
       missing.map(async ({ key, g, tree }) => {
         if (tree) {
-          const variant = await this.workers.run({ type: "tree", species: g.species, variant: g.variant, seed: config.seed, params: treeParamsFor(config, g.species) });
+          const task = this.treeTask(g.species, g.variant, config);
+          const variant = await (this.ahead.get(key) ?? this.workers.run(task));
           if (stale()) return;
           await nextFrame();
           if (stale()) return;
-          this.trees.set(key, this.createTree(key, variant));
+          this.trees.set(key, this.createTree(key, variant, task));
         } else {
-          const variant = await this.workers.run({ type: "plant", species: g.species, variant: g.variant, seed: config.seed + (config.plants.speciesSeed[g.species] ?? 0) * 977 });
+          const task = { type: "plant" as const, species: g.species, variant: g.variant, seed: config.seed + (config.plants.speciesSeed[g.species] ?? 0) * 977 };
+          const variant = await this.workers.run(task);
           if (stale()) return;
-          const geometries = variant.lods.map(toGeometry) as [THREE.BufferGeometry, THREE.BufferGeometry];
-          geometries[0].computeBoundingBox();
-          const box = geometries[0].boundingBox!;
-          const size = { radius: Math.max(-box.min.x, box.max.x, -box.min.z, box.max.z), height: box.max.y };
-          this.plants.set(key, { key, geometries, size });
+          const p = variant.lods[0].position;
+          const size = { radius: 0, height: -Infinity };
+          for (let i = 0; i < p.length; i += 3) {
+            size.radius = Math.max(size.radius, Math.abs(p[i]), Math.abs(p[i + 2]));
+            size.height = Math.max(size.height, p[i + 1]);
+          }
+          const bounds = boundsOf(...variant.lods);
+          const geometries = variant.lods.map((l) => toGeometry(l)) as [THREE.BufferGeometry, THREE.BufferGeometry];
+          this.plants.set(key, { key, geometries, recipe: task, bounds, size });
         }
         done++;
         const name = tree ? TREES[g.species].name : PLANTS[g.species].name;
         this.progress(`Growing ${name.toLowerCase()}`, 0.24 + 0.74 * (done / missing.length));
       }),
     );
+    this.stage.release();
+    this.ahead.clear();
     if (stale() || this.cleared) return;
 
     this.clearPools();
+    this.adoptSheets([...treeJobs.keys()]);
     this.distribution = result;
     const { nx, nz } = this.terrainData!;
     this.terrain.setMask(result.mask, config, nx, nz);
+    this.grass.setGround(this.sampler!, result.mask);
     this.grass.group.visible = true;
     for (const g of result.groups) {
       const pool = this.createPool(g, this.assetKey(g, config));
       this.pools.push(pool);
       this.poolGroup.add(pool.object);
+      pool.casters.forEach((c, i) => c.children.length && this.atmosphere.cascades[i].add(c));
     }
+    this.createCards(result, config);
     for (const [k, a] of this.trees) {
       if (!treeJobs.has(k)) {
         this.disposeTree(a);
@@ -589,22 +674,105 @@ export class VegetationEngine {
     }
     this.cullDirty = true;
     this.shadowDirty = 2;
+    this.warmup = 3;
+  }
+
+  /** Decides which texture array this layout's impostors will live in and makes room there. */
+  private prepareSheets(keys: string[], jobs: Map<string, InstanceGroup>) {
+    for (const size of ["tall", "low"] as const) {
+      const need = keys.filter((k) => sheetSize(jobs.get(k)!.species) === size);
+      const shown = this.sheets[size];
+      if (!need.length || (shown && shown.capacity <= need.length * 2 && need.every((k) => this.trees.get(k)?.impostor.sheet === shown))) {
+        this.dropSheets(size);
+        this.nextSheets[size] = need.length ? shown : null;
+        continue;
+      }
+      // A superseded rebuild may have left a partly filled array. Keep what this layout can use of it.
+      const wanted = new Set(need);
+      let next = this.nextSheets[size];
+      if (next === shown) next = null;
+      if (next && next.capacity < need.length) {
+        this.dropSheets(size);
+        next = null;
+      }
+      if (next) for (const [k, a] of [...this.trees]) if (a.impostor.sheet === next && !wanted.has(k)) this.forget(k, a);
+      const cell = CARD_CELL[size];
+      this.nextSheets[size] = next ?? new SheetArray(this.stage, cell * VIEWS, cell * ELEVATIONS.length, need.length);
+    }
+  }
+
+  /** Discards the pending array of a superseded rebuild together with the trees that only live there. */
+  private dropSheets(size: SheetSize) {
+    const next = this.nextSheets[size];
+    this.nextSheets[size] = null;
+    if (!next || next === this.sheets[size]) return;
+    for (const [k, a] of [...this.trees]) if (a.impostor.sheet === next) this.forget(k, a);
+    next.dispose();
+  }
+
+  private forget(key: string, asset: TreeAsset) {
+    this.disposeTree(asset);
+    this.trees.delete(key);
+  }
+
+  /** Moves reused impostors into the new array, finishes its mip chain and retires the old one. */
+  private adoptSheets(keys: string[]) {
+    for (const size of ["tall", "low"] as const) {
+      const next = this.nextSheets[size];
+      const old = this.sheets[size];
+      if (next && next !== old) {
+        for (const k of keys) {
+          const a = this.trees.get(k)!;
+          if (sheetSize(a.variant.species) !== size || a.impostor.sheet === next) continue;
+          const slot = next.take();
+          next.adopt(a.impostor.sheet, a.impostor.slot, slot);
+          a.impostor = { ...a.impostor, sheet: next, slot };
+        }
+        next.seal();
+      }
+      if (old && old !== next) old.dispose();
+      this.sheets[size] = next;
+      this.nextSheets[size] = null;
+    }
+    this.renderer.setRenderTarget(null);
+  }
+
+  private createCards(result: Distribution, config: EngineConfig) {
+    for (const size of ["tall", "low"] as const) {
+      const sheet = this.sheets[size];
+      if (!sheet) continue;
+      const kinds = result.groups
+        .filter((g) => g.kind === "tree" && sheetSize(g.species) === size)
+        .map((group): CardKind => {
+          const { impostor, leaf } = this.trees.get(this.assetKey(group, config))!;
+          const { slot, halfWidth, halfHeight, center } = impostor;
+          return { group, slot, halfWidth, halfHeight, center, leaf, levels: treeReach(group.species) };
+        });
+      if (!kinds.length) continue;
+      const pool = new CardPool(kinds, sheet.capacity, this.quad, (traits) => createImpostorMaterial(this.shared, sheet.texture, traits), size === "tall" ? 6 : 1.1);
+      this.cards.push(pool);
+      this.poolGroup.add(pool.object);
+    }
   }
 
   private assetKey(g: InstanceGroup, config: EngineConfig): string {
     if (g.kind === "plant") return `${g.species}:${g.variant}:${config.seed}:${config.plants.speciesSeed[g.species] ?? 0}`;
-    const { leafHue: _h, sizeVariation: _s, ...shape } = treeParamsFor(config, g.species);
+    return this.treeKey(g.species, g.variant, config);
+  }
+
+  private treeKey(species: string, variant: number, config: EngineConfig): string {
+    const { leafHue: _h, sizeVariation: _s, ...shape } = treeParamsFor(config, species);
     // Bark moss is baked into the asset, so biomes with different moss must not share it.
-    return `${g.species}:${g.variant}:${config.seed}:${BIOMES[config.biome].ground.moss}:${JSON.stringify(shape)}`;
+    return `${species}:${variant}:${config.seed}:${BIOMES[config.biome].ground.moss}:${JSON.stringify(shape)}`;
   }
 
   private atlas(id: string): LeafAtlas {
     let a = this.atlases.get(id);
-    if (!a) this.atlases.set(id, (a = bakeLeafAtlas(this.renderer, LEAVES[id], 384)));
+    if (!a) this.atlases.set(id, (a = this.leafBaker.bake(LEAVES[id], 384)));
     return a;
   }
 
-  private createTree(key: string, variant: TreeVariant): TreeAsset {
+  private createTree(key: string, variant: TreeVariant, recipe: TreeAsset["recipe"]): TreeAsset {
     const spec = TREES[variant.species];
     const biome = BIOMES[this.config.biome];
     const bark = barkUniforms(spec, this.barkArrays, biome.ground.moss * (spec.bark === 2 ? 0.35 : 1));
@@ -615,73 +783,79 @@ export class VegetationEngine {
       this.traits.set(spec.id, traits);
     }
     const leaf = leafUniforms(leafType, this.atlas(leafType.id), traits);
+    const [full, simple] = variant.lods;
+    const bounds = boundsOf(full.wood, full.leaves, simple.wood, simple.leaves);
+    const vineBounds = boundsOf(variant.vine);
     const geometries = variant.lods.map((l) => ({ wood: toGeometry(l.wood), leaves: l.leaves ? toGeometry(l.leaves) : null }));
-    const small = spec.shrub || spec.id === "sapling";
-    const impostor = this.impostors.bake(geometries[0].wood, geometries[0].leaves, bark, spec.leaf ? leaf : null, variant, small ? 96 : 256);
-    return { key, variant, geometries, vine: variant.vine ? toGeometry(variant.vine) : null, impostor, bark, leaf };
+    const size = sheetSize(spec.id);
+    const impostor = this.impostors.bake(geometries[0].wood, geometries[0].leaves, bark, spec.leaf ? leaf : null, variant, CARD_CELL[size], this.nextSheets[size]!);
+    const { species, variant: index, height, radius, trunkRadius } = variant;
+    return { key, variant: { species, variant: index, height, radius, trunkRadius }, recipe, bounds, vineBounds, geometries, vine: variant.vine ? toGeometry(variant.vine) : null, impostor, bark, leaf };
+  }
+
+  /** One material and cross-fade per species and detail level, created on first use. */
+  private shareMaterial(key: string, create: (fade: FadeUniform) => THREE.Material) {
+    let entry = this.materials.get(key);
+    if (!entry) {
+      const fade = makeFade();
+      this.materials.set(key, (entry = { material: create(fade), fade }));
+    }
+    return entry;
   }
 
   private createPool(g: InstanceGroup, key: string): InstancePool {
     const s = this.shared;
-    let scale = 1;
-    for (let i = 0; i < g.count; i++) scale = Math.max(scale, Math.hypot(g.matrices[i * 16 + 4], g.matrices[i * 16 + 5], g.matrices[i * 16 + 6]));
+    const ground = (x: number, z: number) => this.sampler!.lowestNear(x, z, FLOOR_REACH);
 
     if (g.kind === "plant") {
       const spec = PLANTS[g.species];
       const asset = this.plants.get(key)!;
-      const material = (fade: { value: THREE.Vector4 }): THREE.Material => {
+      const create = (fade: FadeUniform): THREE.Material => {
         if (spec.material === "rock") return createRockMaterial(s, this.groundArrays, this.terrain.look.uRock, this.terrain.rockMoss, fade);
         if (spec.material === "bark") return createBarkMaterial(s, barkUniforms({ bark: g.species === "log" ? 4 : 0, barkColor: [0.19, 0.155, 0.12] }, this.barkArrays, BIOMES[this.config.biome].ground.moss * 1.5), fade);
         return createPlantMaterial(s, fade, { gloss: spec.category === "fern" ? 0.35 : 0.24, translucency: spec.category === "debris" ? 0.15 : 0.9 });
       };
       const levels: PoolLevel[] = [0, 1].map((i) => {
-        const fade = makeFade();
+        const { material, fade } = this.shareMaterial(`${g.species}:${i}`, create);
         const far = i ? spec.far : spec.near;
-        return { parts: [{ geometry: asset.geometries[i], material: material(fade) }], near: 0, far, band: i ? far * 0.3 : Math.min(4, far * 0.3), scale: i ? "render" : "lod", fade, order: 2 + i * 0.2 } satisfies PoolLevel;
+        // Drawn roughly front to back between the grass rings, so covered surfaces are never shaded.
+        return { parts: [{ geometry: asset.geometries[i], material }], far, band: i ? far * 0.3 : Math.min(4, far * 0.3), scale: i ? "render" : "lod", fade, order: i ? 0.8 : 0.2 } satisfies PoolLevel;
       });
       const depth = spec.material === "plant" ? this.depth.plant : this.depth.wood;
       const shadow: PoolShadow | null = spec.shadow ? { parts: [{ geometry: asset.geometries[1], material: depth }], range: Math.min(spec.far, 55) } : null;
-      return new InstancePool(g, levels, shadow, { radius: asset.size.radius * scale, height: asset.size.height * scale });
+      return new InstancePool(g, levels, shadow, asset.bounds, ground);
     }
 
     const asset = this.trees.get(key)!;
     const spec = TREES[g.species];
-    const size = { radius: asset.variant.radius * scale, height: asset.variant.height * scale };
     if (g.kind === "vine") {
-      const fade = makeFade();
-      const material = createPlantMaterial(s, fade, { gloss: 0.45, translucency: 0.5 }, true);
-      return new InstancePool(g, [{ parts: asset.vine ? [{ geometry: asset.vine, material }] : [], near: 0, far: 34, band: 9, scale: "lod", fade, order: 1.5 }], null, size);
+      const { material, fade } = this.shareMaterial("vine", (f) => createPlantMaterial(s, f, { gloss: 0.45, translucency: 0.5 }, true));
+      return new InstancePool(g, [{ parts: asset.vine ? [{ geometry: asset.vine, material }] : [], far: 34, band: 9, scale: "lod", fade, order: 0.4 }], null, asset.vineBounds, ground);
     }
 
-    const small = spec.shrub || spec.id === "sapling";
-    const distances = small ? [15, 42, 170] : spec.habit === "palm" ? [34, 80, 3000] : [27, 74, 3000];
-    const parts = (i: number, fade: { value: THREE.Vector4 }): PoolPart[] => {
+    const solid = (i: number): Pick<PoolLevel, "parts" | "fade"> => {
       const { wood, leaves } = asset.geometries[i];
-      const out: PoolPart[] = [{ geometry: wood, material: createBarkMaterial(s, asset.bark, fade) }];
-      if (leaves) out.push({ geometry: leaves, material: createFoliageMaterial(s, asset.leaf, fade) });
-      return out;
+      const bark = this.shareMaterial(`${spec.id}:wood${i}`, (f) => createBarkMaterial(s, asset.bark, f));
+      const parts: PoolPart[] = [{ geometry: wood, material: bark.material }];
+      if (leaves) parts.push({ geometry: leaves, material: this.shareMaterial(`${spec.id}:leaf${i}`, () => createFoliageMaterial(s, asset.leaf, bark.fade)).material });
+      return { parts, fade: bark.fade };
     };
-    const f0 = makeFade();
-    const f1 = makeFade();
-    const f2 = makeFade();
+    // The third level, a card, is drawn for all species together by CardPool.
+    const [near, middle] = treeReach(g.species);
     const levels: PoolLevel[] = [
-      { parts: parts(0, f0), near: 0, far: distances[0], band: distances[0] * 0.14, scale: "lod", fade: f0, order: 0 },
-      { parts: parts(1, f1), near: 0, far: distances[1], band: distances[1] * 0.11, scale: "lod", fade: f1, order: 1 },
-      { parts: [{ geometry: this.quad, material: createImpostorMaterial(s, asset.impostor, asset.leaf, f2) }], near: 0, far: distances[2], band: small ? 40 : 200, scale: "render", fade: f2, order: 6 },
+      { ...solid(0), ...near, order: 0.3 },
+      { ...solid(1), ...middle, order: 1 },
     ];
     const proxy: PoolPart[] = [{ geometry: asset.geometries[1].wood, material: this.depth.wood }];
-    if (asset.geometries[1].leaves) proxy.push({ geometry: asset.geometries[1].leaves, material: createFoliageDepthMaterial(s, asset.leaf) });
-    return new InstancePool(g, levels, { parts: proxy, range: small ? 50 : 400 }, size);
+    if (asset.geometries[1].leaves) proxy.push({ geometry: asset.geometries[1].leaves, material: this.shareMaterial(`${spec.id}:depth`, () => createFoliageDepthMaterial(s, asset.leaf)).material });
+    return new InstancePool(g, levels, { parts: proxy, range: isLow(g.species) ? 50 : 400 }, asset.bounds, ground);
   }
 
   private clearPools() {
-    for (const p of this.pools) {
-      p.object.traverse((o) => {
-        const m = (o as THREE.Mesh).material as THREE.Material | undefined;
-        if (m && m !== this.depth.wood && m !== this.depth.plant) m.dispose();
-      });
-      p.dispose();
-    }
+    for (const p of [...this.pools, ...this.cards]) p.dispose();
+    this.cards = [];
+    for (const { material } of this.materials.values()) material.dispose();
+    this.materials.clear();
     this.pools = [];
     this.poolGroup.clear();
   }
@@ -692,7 +866,7 @@ export class VegetationEngine {
       g.leaves?.dispose();
     }
     a.vine?.dispose();
-    a.impostor.target.dispose();
+    a.impostor.sheet.give(a.impostor.slot);
   }
 
   private atlasImage(id: string): THREE.CanvasTexture {
@@ -747,18 +921,48 @@ export class VegetationEngine {
     if (this.sampler) {
       const p = this.config.performance;
       this.cull();
-      this.grass.update(this.camera, this.sampler, this.post.pixelHeight, p.culling);
+      if (this.grass.group.visible) this.grass.update(this.camera, this.post.pixelHeight, p.culling);
       this.terrain.update(this.camera, p.lodDistance);
-      const interval = Math.max(1, Math.round(p.shadowInterval));
-      const due = Math.round(this.elapsed * 60) % interval === 0;
-      this.renderer.shadowMap.needsUpdate = this.shadowDirty > 0 || due;
-      if (this.shadowDirty > 0) this.shadowDirty--;
+      this.renderer.shadowMap.needsUpdate = this.shadowsDue(Math.max(1, Math.round(p.shadowInterval)));
     }
     this.adapt(dt);
+    if (this.sampler) this.grass.prepare(this.camera);
     this.post.render(this.scene, this.camera, this.atmosphere.direction);
   }
 
+  private shadowAge = 0;
+  private shadowBeat = 0;
+  private shadowPosition = new THREE.Vector3(1e9, 0, 0);
+  private shadowRotation = new THREE.Quaternion();
+
+  /**
+   * Quality redraws shadows on every new view and on a fixed beat for the wind. Performance keeps the
+   * same maps but lets small camera motion wait for the beat, since the cascades overlap the view.
+   */
+  private shadowsDue(interval: number): boolean {
+    const forced = this.shadowDirty;
+    if (this.shadowDirty > 0) this.shadowDirty--;
+    const cam = this.camera;
+    if (this.config.performance.profile !== "performance") {
+      this.atmosphere.refreshNearOnly(false);
+      return forced > 0 || Math.round(this.elapsed * 60) % interval === 0;
+    }
+    const strayed = cam.position.distanceToSquared(this.shadowPosition) > 0.25 || Math.abs(cam.quaternion.dot(this.shadowRotation)) < 0.99985;
+    const due = forced > 1 || ++this.shadowAge >= Math.max(3, interval) || (forced > 0 && strayed);
+    if (due) {
+      // With the view at rest only the wind moves shadows; beyond 26 m half the refresh rate is plenty.
+      const resting = forced === 0 && cam.position.equals(this.shadowPosition) && cam.quaternion.equals(this.shadowRotation);
+      this.shadowBeat = resting ? this.shadowBeat + 1 : 0;
+      this.atmosphere.refreshNearOnly(this.shadowBeat % 2 === 1);
+      this.shadowAge = 0;
+      this.shadowPosition.copy(cam.position);
+      this.shadowRotation.copy(cam.quaternion);
+    }
+    return due;
+  }
+
   private light = -1;
+  private heading = new THREE.Vector3();
 
   /** Eye adaptation: exposure opens up beneath a closed canopy and settles again in the open. */
   private adapt(dt: number) {
@@ -768,7 +972,7 @@ export class VegetationEngine {
     let shade = 0;
     const mask = this.distribution?.mask;
     if (mask) {
-      const heading = this.camera.getWorldDirection(new THREE.Vector3());
+      const heading = this.camera.getWorldDirection(this.heading);
       for (const reach of [0, 7, 15]) {
         const x = this.camera.position.x + heading.x * reach;
         const z = this.camera.position.z + heading.z * reach;
@@ -788,19 +992,40 @@ export class VegetationEngine {
   private frustum = new THREE.Frustum();
   private viewProjection = new THREE.Matrix4();
 
+  private cullFov = 0;
+  private receivers = [new Float32Array(24), new Float32Array(24)];
+
   private cull() {
     const cam = this.camera;
-    const moved = cam.position.distanceToSquared(this.cullPosition) > 0.04 || Math.abs(cam.quaternion.dot(this.cullRotation)) < 0.99998;
+    const moved = cam.position.distanceToSquared(this.cullPosition) > 0.04 || Math.abs(cam.quaternion.dot(this.cullRotation)) < 0.99998 || cam.fov !== this.cullFov;
     if (!moved && !this.cullDirty) return;
     this.cullDirty = false;
     this.shadowDirty = Math.max(1, this.shadowDirty);
     this.cullPosition.copy(cam.position);
     this.cullRotation.copy(cam.quaternion);
+    this.cullFov = cam.fov;
     this.frustum.setFromProjectionMatrix(this.viewProjection.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
-    this.frustum.planes.forEach((p, i) => this.planes.set([p.normal.x, p.normal.y, p.normal.z, p.constant], i * 4));
-    const p = this.config.performance;
+    this.frustum.planes.forEach((p, i) => {
+      this.planes[i * 4] = p.normal.x;
+      this.planes[i * 4 + 1] = p.normal.y;
+      this.planes[i * 4 + 2] = p.normal.z;
+      this.planes[i * 4 + 3] = p.constant;
+    });
+    const { performance: p, wind, lighting } = this.config;
+    // A cascade is sampled only between two view depths, so its casters are those shading that slice.
+    const forward = cam.getWorldDirection(this.heading);
+    const eye = forward.dot(cam.position);
+    const { nearEnd, farStart } = this.atmosphere.splits(cam, p.shadowDistance);
+    const slices = [
+      [0, nearEnd],
+      [farStart, p.shadowDistance],
+    ];
+    slices.forEach(([from, to], c) => {
+      const r = this.receivers[c];
+      r.set(this.planes.subarray(0, 16));
+      r.set([forward.x, forward.y, forward.z, -eye - from, -forward.x, -forward.y, -forward.z, eye + to], 16);
+    });
     const d = this.atmosphere.direction;
-    const slope = 1 / Math.max(0.18, d.y);
     const state: CullState = {
       x: cam.position.x,
       y: cam.position.y,
@@ -809,13 +1034,30 @@ export class VegetationEngine {
       culling: p.culling,
       lod: p.lodDistance,
       render: p.renderDistance,
-      shadowDistance: this.config.lighting.shadowQuality > 0 ? p.shadowDistance : 0,
+      // The thresholds above, rounded up: 0.2 m of travel and 0.73 degrees of turn.
+      slack: 0.25,
+      turn: 0.0135,
+      shadowDistance: lighting.shadowQuality > 0 ? p.shadowDistance : 0,
       shadowNear: p.shadowDistance * 0.36 + 6,
-      shadowX: -d.x * slope,
-      shadowZ: -d.z * slope,
+      receivers: this.receivers,
+      sunX: d.x,
+      sunY: d.y,
+      sunZ: d.z,
+      floor: this.sampler!.data.minHeight,
+      gale: wind.strength * (0.34 + wind.gustStrength * 1.7) * wind.zones.reduce((a, z) => a * Math.max(1, z.strength), 1),
+      treeFlex: wind.treeFlex,
+      plantFlex: wind.grassFlex,
     };
     for (const pool of this.pools) pool.update(state);
+    for (const pool of this.cards) pool.update(state);
   }
+
+  /** Half-second samples to wait before trying a higher render scale again. */
+  private hold = 0;
+  private patience = 4;
+  private climbing = false;
+  /** Samples to ignore after a rebuild, while shaders compile. */
+  private warmup = 0;
 
   private measure(raw: number) {
     this.frameTimes.push(raw);
@@ -828,7 +1070,19 @@ export class VegetationEngine {
     if (this.config.performance.adaptive && document.visibilityState === "visible" && this.distribution) {
       // Render scale drifts toward a stable frame time instead of dropping frames.
       const target = 1 / 50;
-      const next = median > target * 1.12 ? this.adaptive * 0.93 : median < target * 0.88 ? this.adaptive * 1.03 : this.adaptive;
+      let next = this.adaptive;
+      if (this.warmup > 0) this.warmup--;
+      else if (median > target * 1.12) {
+        next *= 0.93;
+        // Every change reallocates all render targets, so a climb that failed is retried ever later
+        // instead of oscillating around the limit.
+        if (this.climbing) this.patience = Math.min(24, this.patience * 2);
+        this.climbing = false;
+        this.hold = this.patience;
+      } else if (median < target * 0.88 && this.hold-- <= 0) {
+        next *= 1.03;
+        this.climbing = true;
+      }
       const bounded = Math.max(0.5, Math.min(1, next));
       if (Math.abs(bounded - this.adaptive) > 0.01) {
         this.adaptive = bounded;
@@ -839,7 +1093,7 @@ export class VegetationEngine {
       fps: Math.round(1 / Math.max(1e-3, median)),
       calls: this.renderer.info.render.calls,
       triangles: this.renderer.info.render.triangles,
-      instances: this.pools.reduce((a, p) => a + p.visible, 0),
+      instances: [...this.pools, ...this.cards].reduce((a, p) => a + p.visible, 0),
       blades: this.grass.group.visible ? this.grass.bladesDrawn : 0,
       virtualBlades: this.grass.virtualBlades,
       trees: this.distribution?.trees ?? 0,

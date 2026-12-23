@@ -44,6 +44,33 @@ export class TerrainSampler {
     return out;
   }
 
+  private blocks: { size: number; columns: number; rows: number; low: Float32Array } | null = null;
+
+  /** Lowest ground within at least `reach` metres of a point (the value is conservative, never too high). */
+  lowestNear(x: number, z: number, reach: number): number {
+    const { nx, nz, heights, width, depth } = this.data;
+    if (!this.blocks || this.blocks.size !== reach) {
+      const columns = Math.ceil(width / reach);
+      const rows = Math.ceil(depth / reach);
+      const low = new Float32Array(columns * rows).fill(Infinity);
+      for (let j = 0; j < nz; j++) {
+        const b = Math.min(rows - 1, Math.floor(((j / (nz - 1)) * depth) / reach));
+        for (let i = 0; i < nx; i++) {
+          const k = b * columns + Math.min(columns - 1, Math.floor(((i / (nx - 1)) * width) / reach));
+          const h = heights[j * nx + i];
+          if (h < low[k]) low[k] = h;
+        }
+      }
+      this.blocks = { size: reach, columns, rows, low };
+    }
+    const { columns, rows, low } = this.blocks;
+    const ci = Math.max(0, Math.min(columns - 1, Math.floor((x + this.halfW) / reach)));
+    const cj = Math.max(0, Math.min(rows - 1, Math.floor((z + this.halfD) / reach)));
+    let out = Infinity;
+    for (let j = Math.max(0, cj - 1); j <= Math.min(rows - 1, cj + 1); j++) for (let i = Math.max(0, ci - 1); i <= Math.min(columns - 1, ci + 1); i++) out = Math.min(out, low[j * columns + i]);
+    return out;
+  }
+
   /** Nearest-texel lookup in the packed surface map. Channel 2 is rock, 3 is moisture. */
   surface(x: number, z: number, channel: number): number {
     const { nx, nz, surface, width, depth } = this.data;

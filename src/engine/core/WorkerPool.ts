@@ -43,9 +43,17 @@ export class WorkerPool {
     }
   }
 
-  run<T extends Task>(task: T): Promise<TaskResults[T["type"]]> {
+  /** Whether queued work really runs beside the main task rather than after it. */
+  get parallel(): boolean {
+    return !this.inline && this.all.length > 1;
+  }
+
+  /** Urgent tasks jump the queue, so speculative growth never delays the step everything waits for. */
+  run<T extends Task>(task: T, urgent = false): Promise<TaskResults[T["type"]]> {
     return new Promise((resolve, reject) => {
-      this.queue.push({ id: this.nextId++, task, resolve: resolve as (value: never) => void, reject });
+      const job: Job = { id: this.nextId++, task, resolve: resolve as (value: never) => void, reject };
+      if (urgent) this.queue.unshift(job);
+      else this.queue.push(job);
       this.pump();
     });
   }

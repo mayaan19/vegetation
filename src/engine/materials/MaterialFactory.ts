@@ -92,6 +92,8 @@ void RE_Direct_Foliage( const in IncidentLight directLight, const in vec3 geomet
 `;
 
 export interface Hooks {
+  /** Preprocessor lines that must precede the shared wind code. */
+  defines?: string;
   uniforms?: Uniforms;
   vertexPars?: string;
   /** Runs after `objectNormal` is declared. */
@@ -112,8 +114,8 @@ export interface Hooks {
   /** Runs once lighting has been accumulated. */
   afterLight?: string;
   foliage?: boolean;
-  /** Dithered distance fade driven by `uFade`. */
-  fade?: boolean;
+  /** Dithered distance fade driven by the uniform `uFade`, or by a value each instance looks up itself. */
+  fade?: boolean | "instance";
   key: string;
 }
 
@@ -131,22 +133,24 @@ export function extendMaterial<T extends THREE.Material>(material: T, shared: Sh
   const isDepth = (material as unknown as THREE.MeshDepthMaterial).isMeshDepthMaterial === true;
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, shared, hooks.uniforms);
-    const fade = hooks.fade && !isDepth;
+    const fade = !isDepth && hooks.fade;
     let v = shader.vertexShader;
     v = replace(
       v,
       "common",
-      `#include <common>\n${COMMON_GLSL}\n${WIND_GLSL}\n${fade ? "uniform vec4 uFade;\nvarying vec2 vNFFade;" : ""}\n#ifdef USE_INSTANCING\n#define NF_ORIGIN ( modelMatrix * vec4( instanceMatrix[ 3 ].xyz, 1.0 ) ).xyz\n#else\n#define NF_ORIGIN modelMatrix[ 3 ].xyz\n#endif\n${hooks.vertexPars ?? ""}`,
+      `#include <common>\n${hooks.defines ?? ""}\n${COMMON_GLSL}\n${WIND_GLSL}\n${fade ? `${fade === "instance" ? "" : "uniform "}vec4 uFade;\nvarying vec2 vNFFade;` : ""}\n#ifdef USE_INSTANCING\n#define NF_ORIGIN instanceMatrix[ 3 ].xyz\n#else\n#define NF_ORIGIN vec3( 0.0 )\n#endif\n${hooks.vertexPars ?? ""}`,
     );
     if (hooks.normal) v = replace(v, "beginnormal_vertex", `#include <beginnormal_vertex>\n${hooks.normal}`);
     v = replace(
       v,
       "project_vertex",
-      `vec4 nfWorld = vec4( transformed, 1.0 );
-#ifdef USE_INSTANCING
-nfWorld = instanceMatrix * nfWorld;
+      // Every engine mesh sits at the origin, so the model matrix is never applied. The fourth row of
+      // the instance matrix carries aInst, hence the explicit w.
+      `#ifdef USE_INSTANCING
+vec4 nfWorld = vec4( ( instanceMatrix * vec4( transformed, 1.0 ) ).xyz, 1.0 );
+#else
+vec4 nfWorld = vec4( transformed, 1.0 );
 #endif
-nfWorld = modelMatrix * nfWorld;
 ${hooks.position ?? ""}
 vNFWorld = nfWorld.xyz;
 vec4 mvPosition = viewMatrix * nfWorld;
@@ -175,11 +179,17 @@ ${fade ? FADE_VERTEX : ""}`,
   return material;
 }
 
+/**
+ * Per-instance traits (random, tint, wind response, age) travel in the fourth row of the instance
+ * matrix, which an affine transform leaves unused. One 64-byte record replaces two streams of 80.
+ */
+export const INSTANCE_TRAITS = "#define aInst vec4( instanceMatrix[ 0 ].w, instanceMatrix[ 1 ].w, instanceMatrix[ 2 ].w, instanceMatrix[ 3 ].w )";
+
 /** Shared per-instance plumbing for everything drawn through an InstancePool. */
 export const INSTANCE_VERTEX = /* glsl */ `
 attribute vec4 aWind;
 attribute vec4 aData;
-attribute vec4 aInst;
+${INSTANCE_TRAITS}
 varying vec4 vData;
 varying vec4 vInst;
 `;

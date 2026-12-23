@@ -25,8 +25,6 @@ export class Atmosphere {
     this.sun.shadow.bias = -0.0004;
     this.sun.shadow.normalBias = 0.035;
     this.sun.shadow.radius = 1.6;
-    // Pools use the cascade index to skip distant casters in the near map.
-    for (let i = 0; i < 2; i++) this.sun.shadow.getCamera(i).userData.nfCascade = i;
     this.dome = new THREE.Mesh(
       new THREE.SphereGeometry(1, 48, 24),
       new THREE.ShaderMaterial({
@@ -62,6 +60,49 @@ export class Atmosphere {
     this.dome.frustumCulled = false;
     this.dome.renderOrder = 50;
     this.group.add(this.sun, this.ambient, this.dome);
+
+    // Each cascade has its own caster list; three.js asks for the frustum right before drawing one.
+    this.casters.matrixWorldAutoUpdate = false;
+    this.casters.add(...this.cascades);
+    const shadow = this.sun.shadow;
+    const frustum = shadow.getFrustum.bind(shadow);
+    shadow.getFrustum = (index = 0) => {
+      this.cascades.forEach((g, i) => (g.visible = i === index && !(this.nearOnly && i > 0)));
+      return frustum(index);
+    };
+  }
+
+  /** Shadow proxies live outside the visible scene, so the colour pass never walks or sorts them. */
+  readonly casters = new THREE.Scene();
+  readonly cascades = [new THREE.Group(), new THREE.Group()];
+
+  private nearOnly = false;
+
+  /**
+   * Limits the next shadow pass to the near half of the atlas; the far half keeps its last content.
+   * Only valid while camera and sun stand still, because the far cascade is fitted to the view.
+   */
+  refreshNearOnly(only: boolean) {
+    const map = this.sun.shadow.map;
+    if (!map) return;
+    this.nearOnly = only;
+    map.scissor.set(0, 0, map.width / 2, map.height);
+    map.scissorTest = only;
+  }
+
+  /** Makes the shadow pass draw the caster scene in place of the visible one. */
+  attach(renderer: THREE.WebGLRenderer) {
+    const pass = renderer.shadowMap as unknown as { render(lights: THREE.Light[], scene: THREE.Object3D, camera: THREE.Camera): void };
+    const render = pass.render;
+    pass.render = (lights, _scene, camera) => render.call(pass, lights, this.casters, camera);
+  }
+
+  /** View depths at which the near cascade ends and the far one starts to blend in. */
+  splits(camera: THREE.PerspectiveCamera, distance: number): { nearEnd: number; farStart: number } {
+    const near = camera.near;
+    const far = Math.max(near + 1e-6, Math.min(distance, camera.far));
+    const end = ((near + far) / 2 + near * Math.sqrt(far / near)) / 2;
+    return { nearEnd: end, farStart: end - 0.1 * (end - near) };
   }
 
   configure(config: EngineConfig, minHeight: number) {
@@ -104,10 +145,19 @@ export class Atmosphere {
     const s = this.sun.shadow;
     this.sun.castShadow = quality > 0;
     const size = [512, 1024, 2048, 3072][quality] ?? 2048;
-    if (s.mapSize.x !== size) {
+    if (s.mapSize.x !== size || !s.map) {
       s.mapSize.set(size, size);
       s.map?.dispose();
-      s.map = null;
+      // three.js would pair the depth texture with an RGBA8 colour texture of equal size that nothing
+      // ever samples. A single-channel attachment keeps the framebuffer complete for a quarter of it.
+      const [w, h] = [size * 2, size];
+      const map = new THREE.WebGLRenderTarget(w, h, { format: THREE.RedFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+      const depth = new THREE.DepthTexture(w, h, THREE.UnsignedIntType);
+      depth.format = THREE.DepthFormat;
+      depth.compareFunction = THREE.LessEqualCompare;
+      depth.minFilter = depth.magFilter = THREE.LinearFilter;
+      map.depthTexture = depth;
+      s.map = map;
     }
     s.camera.far = distance;
     s.needsUpdate = true;

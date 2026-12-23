@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { Random, hashString } from "../../core/Random";
+import type { BakeStage } from "../../rendering/BakeStage";
 import { ATLAS_COLS, ATLAS_ROWS, SPRAY_CELLS } from "../trees/TreeGenerator";
 import { type LeafType, leafHalfWidth, palmateRadius } from "./LeafLibrary";
 
@@ -247,90 +248,102 @@ function composeSpray(g: SprayGeometry, type: LeafType, random: Random) {
   }
 }
 
-/** Renders sprays and single leaves from true leaf meshes into a mipmapped colour and normal atlas. */
-export function bakeLeafAtlas(renderer: THREE.WebGLRenderer, type: LeafType, cell: number): LeafAtlas {
-  const g = new SprayGeometry();
-  const random = new Random(hashString(type.id));
-  for (let i = 0; i < ATLAS_COLS * ATLAS_ROWS; i++) {
-    g.cellX = i % ATLAS_COLS;
-    g.cellY = Math.floor(i / ATLAS_COLS);
-    if (i < SPRAY_CELLS) composeSpray(g, type, random);
-    else if (type.arrangement === "frond") g.leaf({ ...type, aspect: 0.9 }, 0, 0.005, 0, 0.98, 0.1, random, 0);
-    else g.leaf({ ...type, aspect: type.shape === "palmate" ? type.aspect : Math.min(0.92, type.aspect) }, 0, 0.01, random.spread(0.04), 0.95, 0.1, random, 0.05);
-  }
-  const target = new THREE.WebGLRenderTarget(cell * ATLAS_COLS, cell * ATLAS_ROWS, {
-    count: 2,
-    generateMipmaps: true,
-    minFilter: THREE.LinearMipmapLinearFilter,
-    magFilter: THREE.LinearFilter,
-    depthBuffer: true,
-  });
-  for (const t of target.textures) t.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+const HEAD = "layout( location = 1 ) out highp vec4 nfNormal;";
 
-  const fragmentHead = "layout( location = 1 ) out highp vec4 nfNormal;";
-  const material = new THREE.ShaderMaterial({
-    uniforms: {
-      uTwig: { value: new THREE.Vector3(...type.twig) },
-      uBlossom: { value: new THREE.Vector3(...(type.blossom?.color ?? [1, 1, 1])) },
-      uCenter: { value: new THREE.Vector3(...(type.blossom?.center ?? [1, 1, 1])) },
-      uVeins: { value: type.shape === "needle" || type.shape === "scale" ? 0 : type.arrangement === "frond" ? 0.3 : 1 },
-    },
-    vertexShader: `attribute vec2 aNormal; attribute vec2 aInfo; varying vec2 vUv; varying vec2 vN; varying vec2 vInfo; varying float vZ;
-      void main() { vUv = uv; vN = aNormal; vInfo = aInfo; vZ = position.z; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }`,
-    fragmentShader: `${fragmentHead}
-      varying vec2 vUv; varying vec2 vN; varying vec2 vInfo; varying float vZ;
-      uniform vec3 uTwig; uniform vec3 uBlossom; uniform vec3 uCenter; uniform float uVeins;
-      float hash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
-      void main() {
-        float occ = mix( 0.62, 1.0, smoothstep( 0.02, 0.2, vZ ) );
-        vec3 c; vec2 n = vN; float mask = 1.0; float thick = 1.0;
-        if ( vInfo.x < 0.5 ) { c = uTwig * ( 0.75 + 0.4 * ( 1.0 - abs( vUv.x ) ) ) * occ; mask = 0.0; thick = 0.0; }
-        else if ( vInfo.x < 1.5 ) {
-          float u = abs( vUv.x );
-          float rib = smoothstep( 0.1, 0.02, u ) * ( 1.0 - vUv.y * 0.6 );
-          float phase = vUv.y * 8.5 - u * 1.9;
-          float vein = smoothstep( 0.11, 0.02, abs( fract( phase ) - 0.5 ) ) * ( 1.0 - u * 0.6 );
-          float cell = hash( floor( vec2( vUv.x * 14.0, vUv.y * 26.0 ) ) );
-          float tone = mix( 0.8, 1.22, vInfo.y ) * ( 0.95 + cell * 0.08 );
-          c = vec3( 0.5 ) * tone * occ;
-          c *= mix( vec3( 1.0 ), vec3( 1.16, 1.06, 0.82 ), smoothstep( 0.55, 1.0, fract( vInfo.y * 7.3 ) ) );
-          c += vec3( 0.13, 0.12, 0.06 ) * ( rib * 0.9 + vein * 0.3 ) * uVeins;
-          c = mix( c, c * vec3( 1.2, 1.04, 0.72 ), smoothstep( 0.8, 1.0, u ) * 0.45 * uVeins );
-          n += vec2( ( fract( phase ) - 0.5 ) * 0.45 * sign( vUv.x ), 0.0 ) * uVeins * step( 0.08, u );
-          thick = 1.0 - rib * 0.6 * uVeins;
-        } else if ( vInfo.x < 2.5 ) { c = uBlossom * mix( 0.62, 1.0, vUv.x ) * mix( 0.86, 1.06, vInfo.y ) * occ; mask = 0.0; thick = 0.7; }
-        else { c = uCenter * mix( 0.7, 1.1, vUv.x ); mask = 0.0; thick = 0.0; }
-        gl_FragColor = vec4( sqrt( clamp( c, 0.0, 1.0 ) ), 1.0 );
-        nfNormal = vec4( clamp( n, -0.95, 0.95 ) * 0.5 + 0.5, mask, thick );
-      }`,
-    side: THREE.DoubleSide,
-    blending: THREE.NoBlending,
-  });
-  const backdrop = new THREE.Mesh(
-    new THREE.PlaneGeometry(2, 2),
-    new THREE.ShaderMaterial({
-      vertexShader: "void main() { gl_Position = vec4( position.xy, 0.9999, 1.0 ); }",
-      fragmentShader: `${fragmentHead} void main() { gl_FragColor = vec4( vec3( 0.68 ), 0.0 ); nfNormal = vec4( 0.5, 0.5, 1.0, 1.0 ); }`,
-      depthWrite: false,
-      depthTest: false,
+/** Renders sprays and single leaves from true leaf meshes into mipmapped colour and normal atlases. */
+export class LeafAtlasBaker {
+  private scene = new THREE.Scene();
+  private camera = new THREE.OrthographicCamera(0, ATLAS_COLS, ATLAS_ROWS, 0, -1, 1);
+  private material: THREE.ShaderMaterial;
+  private backdrop: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+
+  constructor(
+    private renderer: THREE.WebGLRenderer,
+    private stage: BakeStage,
+  ) {
+    this.material = new THREE.ShaderMaterial({
+      uniforms: { uTwig: { value: new THREE.Vector3() }, uBlossom: { value: new THREE.Vector3() }, uCenter: { value: new THREE.Vector3() }, uVeins: { value: 0 } },
+      vertexShader: `attribute vec2 aNormal; attribute vec2 aInfo; varying vec2 vUv; varying vec2 vN; varying vec2 vInfo; varying float vZ;
+        void main() { vUv = uv; vN = aNormal; vInfo = aInfo; vZ = position.z; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }`,
+      fragmentShader: `${HEAD}
+        varying vec2 vUv; varying vec2 vN; varying vec2 vInfo; varying float vZ;
+        uniform vec3 uTwig; uniform vec3 uBlossom; uniform vec3 uCenter; uniform float uVeins;
+        float hash( vec2 p ) { return fract( sin( dot( p, vec2( 127.1, 311.7 ) ) ) * 43758.5453 ); }
+        void main() {
+          float occ = mix( 0.62, 1.0, smoothstep( 0.02, 0.2, vZ ) );
+          vec3 c; vec2 n = vN; float mask = 1.0; float thick = 1.0;
+          if ( vInfo.x < 0.5 ) { c = uTwig * ( 0.75 + 0.4 * ( 1.0 - abs( vUv.x ) ) ) * occ; mask = 0.0; thick = 0.0; }
+          else if ( vInfo.x < 1.5 ) {
+            float u = abs( vUv.x );
+            float rib = smoothstep( 0.1, 0.02, u ) * ( 1.0 - vUv.y * 0.6 );
+            float phase = vUv.y * 8.5 - u * 1.9;
+            float vein = smoothstep( 0.11, 0.02, abs( fract( phase ) - 0.5 ) ) * ( 1.0 - u * 0.6 );
+            float cell = hash( floor( vec2( vUv.x * 14.0, vUv.y * 26.0 ) ) );
+            float tone = mix( 0.8, 1.22, vInfo.y ) * ( 0.95 + cell * 0.08 );
+            c = vec3( 0.5 ) * tone * occ;
+            c *= mix( vec3( 1.0 ), vec3( 1.16, 1.06, 0.82 ), smoothstep( 0.55, 1.0, fract( vInfo.y * 7.3 ) ) );
+            c += vec3( 0.13, 0.12, 0.06 ) * ( rib * 0.9 + vein * 0.3 ) * uVeins;
+            c = mix( c, c * vec3( 1.2, 1.04, 0.72 ), smoothstep( 0.8, 1.0, u ) * 0.45 * uVeins );
+            n += vec2( ( fract( phase ) - 0.5 ) * 0.45 * sign( vUv.x ), 0.0 ) * uVeins * step( 0.08, u );
+            thick = 1.0 - rib * 0.6 * uVeins;
+          } else if ( vInfo.x < 2.5 ) { c = uBlossom * mix( 0.62, 1.0, vUv.x ) * mix( 0.86, 1.06, vInfo.y ) * occ; mask = 0.0; thick = 0.7; }
+          else { c = uCenter * mix( 0.7, 1.1, vUv.x ); mask = 0.0; thick = 0.0; }
+          gl_FragColor = vec4( sqrt( clamp( c, 0.0, 1.0 ) ), 1.0 );
+          nfNormal = vec4( clamp( n, -0.95, 0.95 ) * 0.5 + 0.5, mask, thick );
+        }`,
+      side: THREE.DoubleSide,
       blending: THREE.NoBlending,
-    }),
-  );
-  backdrop.frustumCulled = false;
-  backdrop.renderOrder = -1;
-  const mesh = new THREE.Mesh(g.build(), material);
-  mesh.frustumCulled = false;
-  const scene = new THREE.Scene();
-  scene.add(backdrop, mesh);
-  const camera = new THREE.OrthographicCamera(0, ATLAS_COLS, ATLAS_ROWS, 0, -1, 1);
-  const previous = renderer.getRenderTarget();
-  renderer.setRenderTarget(target);
-  renderer.clear();
-  renderer.render(scene, camera);
-  renderer.setRenderTarget(previous);
-  mesh.geometry.dispose();
-  material.dispose();
-  backdrop.geometry.dispose();
-  (backdrop.material as THREE.Material).dispose();
-  return { color: target.textures[0], normal: target.textures[1], dispose: () => target.dispose() };
+    });
+    this.backdrop = new THREE.Mesh(
+      new THREE.PlaneGeometry(2, 2),
+      new THREE.ShaderMaterial({
+        vertexShader: "void main() { gl_Position = vec4( position.xy, 0.9999, 1.0 ); }",
+        fragmentShader: `${HEAD} void main() { gl_FragColor = vec4( vec3( 0.68 ), 0.0 ); nfNormal = vec4( 0.5, 0.5, 1.0, 1.0 ); }`,
+        depthWrite: false,
+        depthTest: false,
+        blending: THREE.NoBlending,
+      }),
+    );
+    this.backdrop.frustumCulled = false;
+    this.backdrop.renderOrder = -1;
+  }
+
+  bake(type: LeafType, cell: number): LeafAtlas {
+    const g = new SprayGeometry();
+    const random = new Random(hashString(type.id));
+    for (let i = 0; i < ATLAS_COLS * ATLAS_ROWS; i++) {
+      g.cellX = i % ATLAS_COLS;
+      g.cellY = Math.floor(i / ATLAS_COLS);
+      if (i < SPRAY_CELLS) composeSpray(g, type, random);
+      else if (type.arrangement === "frond") g.leaf({ ...type, aspect: 0.9 }, 0, 0.005, 0, 0.98, 0.1, random, 0);
+      else g.leaf({ ...type, aspect: type.shape === "palmate" ? type.aspect : Math.min(0.92, type.aspect) }, 0, 0.01, random.spread(0.04), 0.95, 0.1, random, 0.05);
+    }
+    const u = this.material.uniforms;
+    u.uTwig.value.set(...type.twig);
+    u.uBlossom.value.set(...(type.blossom?.color ?? [1, 1, 1]));
+    u.uCenter.value.set(...(type.blossom?.center ?? [1, 1, 1]));
+    u.uVeins.value = type.shape === "needle" || type.shape === "scale" ? 0 : type.arrangement === "frond" ? 0.3 : 1;
+    this.material.uniformsNeedUpdate = true;
+
+    const mesh = new THREE.Mesh(g.build(), this.material);
+    mesh.frustumCulled = false;
+    this.scene.add(this.backdrop, mesh);
+    const width = cell * ATLAS_COLS;
+    const height = cell * ATLAS_ROWS;
+    const previous = this.renderer.getRenderTarget();
+    const target = this.stage.begin(width, height);
+    this.renderer.setRenderTarget(target);
+    this.renderer.render(this.scene, this.camera);
+    const sheet = this.stage.resolve(width, height, Math.min(4, this.renderer.capabilities.getMaxAnisotropy()));
+    this.renderer.setRenderTarget(previous);
+    this.scene.clear();
+    mesh.geometry.dispose();
+    return { color: sheet.textures[0], normal: sheet.textures[1], dispose: () => sheet.dispose() };
+  }
+
+  dispose() {
+    this.material.dispose();
+    this.backdrop.geometry.dispose();
+    this.backdrop.material.dispose();
+  }
 }

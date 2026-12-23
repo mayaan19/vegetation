@@ -34,78 +34,118 @@ export interface GeometryData {
   /** ambient occlusion, then per-material channels. */
   data: Uint8Array;
   color?: Uint8Array;
-  index: Uint32Array;
+  /** 16-bit whenever the vertex count allows, which covers every species. */
+  index: Uint16Array | Uint32Array;
 }
 
 export type Wind = [number, number, number, number];
 export type Data = [number, number, number, number];
 
-export class MeshBuilder {
-  position: number[] = [];
-  normal: number[] = [];
-  uv: number[] = [];
-  wind: number[] = [];
-  data: number[] = [];
-  color: number[] = [];
-  index: number[] = [];
+/** Vertex storage that outlives one mesh; a worker recycles it for the next. */
+class Store {
+  position = new Float32Array(3 * 4096);
+  normal = new Int8Array(4 * 4096);
+  uv = new Float32Array(2 * 4096);
+  wind = new Uint8Array(4 * 4096);
+  data = new Uint8Array(4 * 4096);
+  color = new Uint8Array(0);
+  index = new Uint32Array(3 * 4096);
 
-  constructor(private colored = false) {}
+  growVertices() {
+    this.position = enlarge(this.position);
+    this.normal = enlarge(this.normal);
+    this.uv = enlarge(this.uv);
+    this.wind = enlarge(this.wind);
+    this.data = enlarge(this.data);
+    if (this.color.length) this.color = enlarge(this.color);
+  }
+}
+
+function enlarge<T extends Float32Array | Int8Array | Uint8Array | Uint32Array>(a: T): T {
+  const out = new (a.constructor as new (n: number) => T)(a.length * 2);
+  out.set(a);
+  return out;
+}
+
+/** Idle stores. A tree fills four builders at once, so that many are worth keeping. */
+const spare: Store[] = [];
+
+const snorm = (v: number) => Math.max(-127, Math.min(127, Math.round(v * 127)));
+const unorm = (v: number) => Math.max(0, Math.min(255, Math.round(v * 255)));
+/** Square-root encoding keeps dark botanical colours free of banding. */
+const pigment = (v: number) => unorm(Math.sqrt(Math.max(0, v)));
+
+/** Writes vertices straight into their packed GPU layout; nothing is boxed or converted afterwards. */
+export class MeshBuilder {
+  private store: Store;
+  private vertices = 0;
+  private corners = 0;
+
+  constructor(private colored = false) {
+    this.store = spare.pop() ?? new Store();
+    if (colored && this.store.color.length < this.store.wind.length) this.store.color = new Uint8Array(this.store.wind.length);
+  }
 
   get count(): number {
-    return this.position.length / 3;
+    return this.vertices;
   }
 
   vertex(p: V3, n: V3, u: number, v: number, wind: Wind, data: Data, color?: V3): number {
-    const id = this.position.length / 3;
-    this.position.push(p[0], p[1], p[2]);
-    this.normal.push(n[0], n[1], n[2]);
-    this.uv.push(u, v);
-    this.wind.push(wind[0], wind[1], wind[2], wind[3]);
-    this.data.push(data[0], data[1], data[2], data[3]);
+    const id = this.vertices++;
+    const s = this.store;
+    if (id * 4 === s.wind.length) s.growVertices();
+    const three = id * 3;
+    const four = id * 4;
+    s.position[three] = p[0];
+    s.position[three + 1] = p[1];
+    s.position[three + 2] = p[2];
+    s.normal[four] = snorm(n[0]);
+    s.normal[four + 1] = snorm(n[1]);
+    s.normal[four + 2] = snorm(n[2]);
+    s.uv[id * 2] = u;
+    s.uv[id * 2 + 1] = v;
+    for (let c = 0; c < 4; c++) {
+      s.wind[four + c] = unorm(wind[c]);
+      s.data[four + c] = unorm(data[c]);
+    }
     if (this.colored) {
-      const c = color ?? [1, 1, 1];
-      this.color.push(c[0], c[1], c[2]);
+      s.color[four] = color ? pigment(color[0]) : 255;
+      s.color[four + 1] = color ? pigment(color[1]) : 255;
+      s.color[four + 2] = color ? pigment(color[2]) : 255;
+      s.color[four + 3] = 255;
     }
     return id;
   }
 
   tri(a: number, b: number, c: number) {
-    this.index.push(a, b, c);
+    const s = this.store;
+    if (this.corners + 3 > s.index.length) s.index = enlarge(s.index);
+    s.index[this.corners++] = a;
+    s.index[this.corners++] = b;
+    s.index[this.corners++] = c;
   }
 
   quad(a: number, b: number, c: number, d: number) {
-    this.index.push(a, b, c, a, c, d);
+    this.tri(a, b, c);
+    this.tri(a, c, d);
   }
 
+  /** Exact-size copies for the result; the builder hands its storage on and must not be used again. */
   finish(): GeometryData {
-    const n = this.count;
-    const normal = new Int8Array(n * 4);
-    for (let i = 0; i < n; i++) {
-      for (let c = 0; c < 3; c++) normal[i * 4 + c] = Math.max(-127, Math.min(127, Math.round(this.normal[i * 3 + c] * 127)));
-    }
-    const pack = (src: number[]) => {
-      const out = new Uint8Array(src.length);
-      for (let i = 0; i < src.length; i++) out[i] = Math.max(0, Math.min(255, Math.round(src[i] * 255)));
-      return out;
+    const n = this.vertices;
+    const s = this.store;
+    const index = s.index.subarray(0, this.corners);
+    const out: GeometryData = {
+      position: s.position.slice(0, n * 3),
+      normal: s.normal.slice(0, n * 4),
+      uv: s.uv.slice(0, n * 2),
+      wind: s.wind.slice(0, n * 4),
+      data: s.data.slice(0, n * 4),
+      color: this.colored ? s.color.slice(0, n * 4) : undefined,
+      index: n > 65535 ? new Uint32Array(index) : new Uint16Array(index),
     };
-    let color: Uint8Array | undefined;
-    if (this.colored) {
-      color = new Uint8Array(n * 4);
-      for (let i = 0; i < n; i++) {
-        // Square-root encoding keeps dark botanical colours free of banding.
-        for (let c = 0; c < 3; c++) color[i * 4 + c] = Math.max(0, Math.min(255, Math.round(Math.sqrt(Math.max(0, this.color[i * 3 + c])) * 255)));
-        color[i * 4 + 3] = 255;
-      }
-    }
-    return {
-      position: new Float32Array(this.position),
-      normal,
-      uv: new Float32Array(this.uv),
-      wind: pack(this.wind),
-      data: pack(this.data),
-      color,
-      index: new Uint32Array(this.index),
-    };
+    if (spare.length < 4) spare.push(s);
+    return out;
   }
 }
 

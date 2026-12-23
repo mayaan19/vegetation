@@ -20,6 +20,11 @@ export class PostPipeline {
   private width = 1;
   private height = 1;
   private samples = 4;
+  private packed = false;
+  private sunPoint = new THREE.Vector3();
+  private heading = new THREE.Vector3();
+  /** The shaft buffer already holds black, so an off-screen sun needs no pass at all. */
+  private shaftsDark = false;
   private exposure = 1;
   /** Multiplier supplied by the engine's eye adaptation. */
   adaptation = 1;
@@ -94,11 +99,17 @@ export class PostPipeline {
   }
 
   private sceneTarget(samples: number) {
-    return new THREE.WebGLRenderTarget(this.width, this.height, { type: THREE.HalfFloatType, samples, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    // Nothing samples scene depth after the resolve, so only colour is resolved.
+    return new THREE.WebGLRenderTarget(this.width, this.height, { ...this.hdr(), samples, resolveDepthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+  }
+
+  /** 64-bit colour by default; the performance profile packs the same range into 32 bits. */
+  private hdr() {
+    return this.packed ? { format: THREE.RGBFormat, type: THREE.UnsignedInt101111Type } : { type: THREE.HalfFloatType };
   }
 
   private half() {
-    return new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
+    return new THREE.WebGLRenderTarget(1, 1, { ...this.hdr(), depthBuffer: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter });
   }
 
   configure(config: EngineConfig) {
@@ -110,6 +121,16 @@ export class PostPipeline {
     this.grade.uniforms.uContrast.value = l.contrast;
     this.grade.uniforms.uWarmth.value = l.warmth;
     const samples = config.performance.antialias ? 4 : 0;
+    const packed = config.performance.profile === "performance";
+    if (packed !== this.packed) {
+      this.packed = packed;
+      this.samples = -1;
+      for (const t of [...this.mips, this.shafts]) t.dispose();
+      this.mips = this.mips.map(() => this.half());
+      this.shafts = this.half();
+      this.shaftsDark = false;
+      this.fit();
+    }
     if (samples !== this.samples) {
       this.samples = samples;
       this.target.dispose();
@@ -121,8 +142,15 @@ export class PostPipeline {
     this.width = Math.max(2, Math.floor(width));
     this.height = Math.max(2, Math.floor(height));
     this.target.setSize(this.width, this.height);
+    this.fit();
+  }
+
+  private fit() {
     this.mips.forEach((m, i) => m.setSize(Math.max(1, this.width >> (i + 1)), Math.max(1, this.height >> (i + 1))));
-    this.shafts.setSize(Math.max(1, this.width >> 2), Math.max(1, this.height >> 2));
+    const w = Math.max(1, this.width >> 2);
+    const h = Math.max(1, this.height >> 2);
+    if (this.shafts.width !== w || this.shafts.height !== h) this.shaftsDark = false;
+    this.shafts.setSize(w, h);
   }
 
   get pixelHeight() {
@@ -143,22 +171,28 @@ export class PostPipeline {
     const shadows = r.shadowMap.autoUpdate;
     r.shadowMap.autoUpdate = false;
 
+    // Shafts read the second mip; the rest of the chain exists only for bloom.
+    const p = this.sunPoint.copy(sun).multiplyScalar(1000).add(camera.position).project(camera);
+    const facing = sun.dot(camera.getWorldDirection(this.heading));
+    const reach = Math.max(0, 1 - Math.max(0, Math.max(Math.abs(p.x), Math.abs(p.y)) - 0.9) / 1.3);
+    const amount = facing > 0 && p.z < 1 ? this.shaftStrength * 0.62 * reach * Math.min(1, facing * 1.6) : 0;
+    const depth = this.bloom > 0 ? this.mips.length : amount > 0 ? 2 : 0;
     let source: THREE.WebGLRenderTarget = this.target;
-    for (const m of this.mips) {
+    for (let i = 0; i < depth; i++) {
+      const m = this.mips[i];
       this.down.uniforms.tMap.value = source.texture;
       this.down.uniforms.uTexel.value.set(1 / source.width, 1 / source.height);
       this.pass(this.down, m);
       source = m;
     }
     // Shafts are extracted before the mip chain is blurred back together.
-    const p = sun.clone().multiplyScalar(1000).add(camera.position).project(camera);
-    const facing = sun.dot(camera.getWorldDirection(new THREE.Vector3()));
-    const reach = Math.max(0, 1 - Math.max(0, Math.max(Math.abs(p.x), Math.abs(p.y)) - 0.9) / 1.3);
-    const amount = facing > 0 && p.z < 1 ? this.shaftStrength * 0.62 * reach * Math.min(1, facing * 1.6) : 0;
-    this.rays.uniforms.uAmount.value = amount;
-    this.rays.uniforms.tMap.value = this.mips[1].texture;
-    this.rays.uniforms.uSun.value.set(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5);
-    this.pass(this.rays, this.shafts);
+    if (amount > 0 || !this.shaftsDark) {
+      this.rays.uniforms.uAmount.value = amount;
+      this.rays.uniforms.tMap.value = this.mips[1].texture;
+      this.rays.uniforms.uSun.value.set(p.x * 0.5 + 0.5, p.y * 0.5 + 0.5);
+      this.pass(this.rays, this.shafts);
+      this.shaftsDark = amount <= 0;
+    }
 
     if (this.bloom > 0) {
       const auto = r.autoClear;

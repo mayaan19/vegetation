@@ -12,6 +12,7 @@ export class WindManager {
     this.u.uWind.value.set(w.strength, w.gustStrength, w.gustFrequency, w.turbulence);
     this.u.uFlex.value.set(w.treeFlex, w.grassFlex, w.leafMovement, 0);
     this.speed = w.speed;
+    this.u.uWindZoneCount.value = Math.min(4, w.zones.length);
     this.u.uWindZones.value.forEach((z, i) => {
       const zone = w.zones[i];
       if (zone) z.set(zone.x, zone.z, zone.radius, zone.strength);

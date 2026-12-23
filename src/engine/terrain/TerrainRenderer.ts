@@ -4,6 +4,7 @@ import type { Biome } from "../ecosystem/BiomeManager";
 import { createGroundMaterial } from "../materials/GroundMaterial";
 import type { SharedUniforms } from "../materials/SharedUniforms";
 import type { SurfaceArrays } from "../materials/TextureBaker";
+import { ANYWHERE, gpuOnly } from "../rendering/gpu";
 import type { TerrainData } from "./TerrainGenerator";
 
 const CHUNK = 48;
@@ -106,9 +107,10 @@ export class TerrainRenderer {
           normal[k + 2] = normal[v * 3 + 2];
         });
         const g = new THREE.BufferGeometry();
-        g.setAttribute("position", new THREE.BufferAttribute(position, 3));
-        g.setAttribute("normal", new THREE.BufferAttribute(normal, 3));
+        g.setAttribute("position", gpuOnly(new THREE.BufferAttribute(position, 3)));
+        g.setAttribute("normal", gpuOnly(new THREE.BufferAttribute(normal, 3)));
         g.setIndex(indices[0]);
+        // Needs the vertices, so it has to happen before they are handed to the GPU.
         g.computeBoundingSphere();
         const mesh = new THREE.Mesh(g, this.material);
         mesh.receiveShadow = true;
@@ -125,6 +127,8 @@ export class TerrainRenderer {
     far.setAttribute("aForest", new THREE.BufferAttribute(data.backdrop.forest, 1));
     far.setIndex(new THREE.BufferAttribute(data.backdrop.index, 1));
     far.computeVertexNormals();
+    far.boundingSphere = ANYWHERE;
+    for (const a of [...Object.values(far.attributes), far.index!]) gpuOnly(a as THREE.BufferAttribute);
     // The first ring borrows the detailed terrain's normals so lighting is continuous.
     this.backdrop = new THREE.Mesh(far, this.farMaterial);
     this.backdrop.frustumCulled = false;
@@ -205,5 +209,5 @@ function gridIndex(w: number, h: number, stride: number): THREE.BufferAttribute 
     const n = (k + stride) % loop.length;
     out.push(loop[k], loop[n], base + k, loop[n], base + n, base + k);
   }
-  return new THREE.BufferAttribute(new Uint32Array(out), 1);
+  return gpuOnly(new THREE.BufferAttribute(base + loop.length > 65535 ? new Uint32Array(out) : new Uint16Array(out), 1));
 }

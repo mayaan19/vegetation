@@ -37,7 +37,8 @@ export function createGroundMaterial(shared: SharedUniforms, arrays: SurfaceArra
 
       // Height-aware blend keeps stones and leaves crisp where layers meet.
       void nfLayer( vec2 uv, vec2 dx, vec2 dy, float id, vec3 color, float weight ) {
-        if ( weight < 0.004 ) return;
+        // Relief adds at most 0.55, so a layer that starts this far below the current top is buried.
+        if ( weight < 0.004 || weight + 0.55 <= nfTop - 0.13 ) return;
         vec4 a = textureGrad( uGroundTex, vec3( uv, id ), dx, dy );
         vec4 d = textureGrad( uGroundDetail, vec3( uv, id ), dx, dy );
         float h = a.a * 0.55 + weight;

@@ -8,9 +8,10 @@ import type { SurfaceArrays } from "./TextureBaker";
 
 const TREE_POSITION = /* glsl */ `
 vData = aData; vInst = aInst;
-nfWorld.xyz = nfWindTree( nfWorld.xyz, NF_ORIGIN, aWind, aInst, NF_LEAFY );
+nfWorld.xyz = nfWindTree( nfWorld.xyz, NF_ORIGIN, aWind, aInst );
 `;
 
+const LEAFY = "#define NF_LEAFY 1";
 const vec = (c: readonly number[]) => new THREE.Vector3(c[0], c[1], c[2]);
 
 export type FadeUniform = { value: THREE.Vector4 };
@@ -60,7 +61,7 @@ export function createBarkMaterial(shared: SharedUniforms, uniforms: Uniforms, f
     key: "bark",
     fade: true,
     uniforms: { ...uniforms, uFade: fade },
-    vertexPars: `#define NF_LEAFY 0.0\n${INSTANCE_VERTEX}\nvarying vec2 vBarkUv;`,
+    vertexPars: `${INSTANCE_VERTEX}\nvarying vec2 vBarkUv;`,
     position: `${TREE_POSITION}\nvBarkUv = uv;`,
     fragmentPars: `${INSTANCE_FRAGMENT}\nvarying vec2 vBarkUv;\n${BARK_GLSL}`,
     color: /* glsl */ `
@@ -90,9 +91,9 @@ export function createBarkMaterial(shared: SharedUniforms, uniforms: Uniforms, f
 }
 
 export function createWoodDepthMaterial(shared: SharedUniforms): THREE.MeshDepthMaterial {
-  return extendMaterial(new THREE.MeshDepthMaterial({ shadowSide: THREE.FrontSide }), shared, {
+  return extendMaterial(new THREE.MeshDepthMaterial({ shadowSide: THREE.FrontSide, colorWrite: false }), shared, {
     key: "wood-depth",
-    vertexPars: `#define NF_LEAFY 0.0\n${INSTANCE_VERTEX}`,
+    vertexPars: `${INSTANCE_VERTEX}`,
     position: TREE_POSITION,
   });
 }
@@ -149,7 +150,8 @@ export function createFoliageMaterial(shared: SharedUniforms, uniforms: Uniforms
     foliage: true,
     keepNormal: true,
     uniforms: { ...uniforms, uFade: fade },
-    vertexPars: `#define NF_LEAFY 1.0\n${INSTANCE_VERTEX}\nvarying vec2 vLeafUv;`,
+    defines: LEAFY,
+    vertexPars: `${INSTANCE_VERTEX}\nvarying vec2 vLeafUv;`,
     position: `${TREE_POSITION}\nvLeafUv = uv;`,
     fragmentPars: `${INSTANCE_FRAGMENT}\nvarying vec2 vLeafUv;\n${LEAF_GLSL}`,
     color: /* glsl */ `
@@ -180,11 +182,12 @@ export function createFoliageMaterial(shared: SharedUniforms, uniforms: Uniforms
 }
 
 export function createFoliageDepthMaterial(shared: SharedUniforms, uniforms: Uniforms): THREE.MeshDepthMaterial {
-  const m = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, shadowSide: THREE.DoubleSide });
+  const m = new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, shadowSide: THREE.DoubleSide, colorWrite: false });
   return extendMaterial(m, shared, {
     key: "foliage-depth",
     uniforms,
-    vertexPars: `#define NF_LEAFY 1.0\n${INSTANCE_VERTEX}\nvarying vec2 vLeafUv;`,
+    defines: LEAFY,
+    vertexPars: `${INSTANCE_VERTEX}\nvarying vec2 vLeafUv;`,
     position: `${TREE_POSITION}\nvLeafUv = uv;`,
     fragmentPars: `${INSTANCE_FRAGMENT}\nvarying vec2 vLeafUv;\n${LEAF_GLSL}`,
     color: "if ( nfShed( vData.y ) || nfCoverage( vLeafUv, texture2D( uLeafTex, vLeafUv ).a ) < 0.45 ) discard;",
@@ -223,7 +226,8 @@ export function createPlantMaterial(shared: SharedUniforms, fade: FadeUniform, l
     foliage: true,
     keepNormal: true,
     uniforms: { uFade: fade, uPlantLook: { value: new THREE.Vector2(look.gloss, look.translucency) } },
-    vertexPars: `#define NF_LEAFY 1.0\n${INSTANCE_VERTEX}\n${PLANT_PARS}`,
+    defines: LEAFY,
+    vertexPars: `${INSTANCE_VERTEX}\n${PLANT_PARS}`,
     position: vine ? `${TREE_POSITION} vPlantColor = aColor * aColor; vPlantUv = uv;` : PLANT_POSITION,
     fragmentPars: `${INSTANCE_FRAGMENT}
       varying vec3 vPlantColor; varying vec2 vPlantUv;
@@ -254,9 +258,10 @@ export function createPlantMaterial(shared: SharedUniforms, fade: FadeUniform, l
 }
 
 export function createPlantDepthMaterial(shared: SharedUniforms): THREE.MeshDepthMaterial {
-  return extendMaterial(new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, shadowSide: THREE.DoubleSide }), shared, {
+  return extendMaterial(new THREE.MeshDepthMaterial({ side: THREE.DoubleSide, shadowSide: THREE.DoubleSide, colorWrite: false }), shared, {
     key: "plant-depth",
-    vertexPars: `#define NF_LEAFY 1.0\n${INSTANCE_VERTEX}\n${PLANT_PARS}`,
+    defines: LEAFY,
+    vertexPars: `${INSTANCE_VERTEX}\n${PLANT_PARS}`,
     position: PLANT_POSITION,
     fragmentPars: `${INSTANCE_FRAGMENT} varying vec3 vPlantColor; varying vec2 vPlantUv;`,
     color: PINNA_CUT,

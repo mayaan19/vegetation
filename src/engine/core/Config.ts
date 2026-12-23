@@ -163,6 +163,8 @@ export interface EngineConfig {
     shadowQuality: number;
   };
   performance: {
+    /** "quality" is pixel-faithful; "performance" also relaxes refresh rates and buffer precision. */
+    profile: Profile;
     lodDistance: number;
     renderDistance: number;
     grassDistance: number;
@@ -175,6 +177,8 @@ export interface EngineConfig {
     antialias: boolean;
   };
 }
+
+export type Profile = "quality" | "performance";
 
 export const DEFAULT_CONFIG: EngineConfig = {
   seed: 1847,
@@ -270,6 +274,7 @@ export const DEFAULT_CONFIG: EngineConfig = {
     shadowQuality: 2,
   },
   performance: {
+    profile: "quality",
     lodDistance: 1,
     renderDistance: 1,
     grassDistance: 1,

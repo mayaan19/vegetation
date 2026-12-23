@@ -58,7 +58,7 @@ export function buildGrassTile(roots: Float32Array, count: number, total: number
   const perBlade = segments * 2 + 1;
   const position = new Float32Array(count * perBlade * 3);
   const blade = new Float32Array(count * perBlade * 4);
-  const index = new Uint32Array(count * (segments * 2 - 1) * 3);
+  const index = new (count * perBlade > 65535 ? Uint32Array : Uint16Array)(count * (segments * 2 - 1) * 3);
   let v = 0;
   let q = 0;
   for (let b = 0; b < count; b++) {

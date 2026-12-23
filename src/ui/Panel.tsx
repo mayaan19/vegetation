@@ -316,6 +316,19 @@ export function Panel({ engine, config, stats, update, act, notify }: Props) {
 
         {tab === "Speed" && (
           <>
+            <Heading>Profile</Heading>
+            <div role="group" aria-label="Performance profile" className="grid grid-cols-2 gap-1.5">
+              {(["quality", "performance"] as const).map((id) => (
+                <Button key={id} active={config.performance.profile === id} onClick={() => update("live", (c) => (c.performance.profile = id))}>
+                  {id === "quality" ? "Quality" : "Performance"}
+                </Button>
+              ))}
+            </div>
+            <p className="text-[11px] leading-snug text-stone-500">
+              {config.performance.profile === "quality"
+                ? "Full detail everywhere. Shadows follow every camera move."
+                : "Same plants and detail. Shadows refresh less often and colour buffers use half the memory."}
+            </p>
             <Params section="performance" get={get} set={set} />
             <Heading>Live statistics</Heading>
             {stats ? (

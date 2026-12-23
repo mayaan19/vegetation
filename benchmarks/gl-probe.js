@@ -1,0 +1,37 @@
+// Injected before the page loads. Wraps WebGL2 so both builds are measured by the same yardstick.
+(() => {
+  const P = WebGL2RenderingContext.prototype;
+  const S = (window.__gl = { buffer: 0, texture: 0, renderbuffer: 0, peak: 0, draws: 0, vertices: 0, instances: 0, triangles: 0, upload: 0, uploads: 0, programs: 0, programSwitches: 0, uniforms: 0, zeroDraws: 0, vaos: 0, live: { buffers: 0, textures: 0, renderbuffers: 0, programs: 0 }, big: [] });
+  const bound = new Map(), tex = new Map(), size = new Map(), unit = { u: 0 };
+  let rb = null;
+  const total = () => S.buffer + S.texture + S.renderbuffer;
+  const put = (o, kind, bytes, note) => { const p = size.get(o); if (p) S[p.kind] -= p.bytes; size.set(o, { kind, bytes, note }); S[kind] += bytes; S.peak = Math.max(S.peak, total()); };
+  const drop = (o) => { const p = size.get(o); if (p) { S[p.kind] -= p.bytes; size.delete(o); } };
+  window.__glTop = (n = 25) => [...size.values()].sort((a, b) => b.bytes - a.bytes).slice(0, n);
+  window.__glGroups = () => { const g = {}; for (const v of size.values()) { const k = `${v.kind}:${v.note}`; g[k] = g[k] || { count: 0, mb: 0 }; g[k].count++; g[k].mb += v.bytes / 1048576; } return g; };
+  const wrap = (name, before) => { const f = P[name]; if (!f) return; P[name] = function (...a) { before.call(this, a); return f.apply(this, a); }; };
+  const FMT = {}; const G = WebGL2RenderingContext;
+  for (const [k, b] of Object.entries({ RGBA8: 4, SRGB8_ALPHA8: 4, RGBA16F: 8, RGBA32F: 16, R32F: 4, R16F: 2, R8: 1, RG8: 2, RG16F: 4, R11F_G11F_B10F: 4, DEPTH_COMPONENT16: 2, DEPTH_COMPONENT24: 4, DEPTH_COMPONENT32F: 4, DEPTH24_STENCIL8: 4, RGBA16UI: 8, RGBA32UI: 16, RG32F: 8, RGB9_E5: 4, RGBA: 4 })) FMT[G[k]] = b;
+  const mip = (w, h, l) => { let s = 0; for (let i = 0; i < l; i++) s += Math.max(1, w >> i) * Math.max(1, h >> i); return s; };
+  wrap("bindBuffer", (a) => bound.set(a[0], a[1]));
+  wrap("bufferData", (a) => { const b = bound.get(a[0]); if (!b) return; const n = typeof a[1] === "number" ? a[1] : a[1]?.byteLength ?? 0; put(b, "buffer", n, a[0] === G.ELEMENT_ARRAY_BUFFER ? "index" : a[2] === G.STATIC_DRAW ? "static" : "dynamic"); S.upload += n; S.uploads++; });
+  wrap("bufferSubData", (a) => { const v = a[2]; const n = a[4] ? a[4] * (v.BYTES_PER_ELEMENT ?? 1) : v.byteLength; S.upload += n; S.uploads++; });
+  wrap("deleteBuffer", (a) => a[0] && drop(a[0])); wrap("deleteTexture", (a) => a[0] && drop(a[0])); wrap("deleteRenderbuffer", (a) => a[0] && drop(a[0]));
+  wrap("activeTexture", (a) => (unit.u = a[0]));
+  wrap("bindTexture", (a) => tex.set(unit.u + ":" + a[0], a[1]));
+  const T = (t) => tex.get(unit.u + ":" + t);
+  wrap("texStorage2D", (a) => T(a[0]) && put(T(a[0]), "texture", mip(a[3], a[4], a[1]) * (FMT[a[2]] ?? 4), `${a[3]}x${a[4]}`));
+  wrap("texStorage3D", (a) => T(a[0]) && put(T(a[0]), "texture", mip(a[3], a[4], a[1]) * a[5] * (FMT[a[2]] ?? 4), `${a[3]}x${a[4]}x${a[5]}`));
+  wrap("texImage2D", (a) => { if (a.length < 9 || !T(a[0])) return; if (a[1] === 0) put(T(a[0]), "texture", a[3] * a[4] * (FMT[a[2]] ?? 4), `${a[3]}x${a[4]}`); });
+  wrap("texImage3D", (a) => { if (a.length >= 10 && a[1] === 0 && T(a[0])) put(T(a[0]), "texture", a[3] * a[4] * a[5] * (FMT[a[2]] ?? 4), `${a[3]}x${a[4]}x${a[5]}`); });
+  const gm = P.generateMipmap; P.generateMipmap = function (t) { const o = T(t), p = o && size.get(o); if (p && !p.mips) { const immut = this.getTexParameter(t, this.TEXTURE_IMMUTABLE_FORMAT); if (!immut) { put(o, "texture", Math.round(p.bytes * 4 / 3), p.note); } size.get(o).mips = true; } return gm.call(this, t); };
+  wrap("bindRenderbuffer", (a) => (rb = a[1]));
+  wrap("renderbufferStorage", (a) => rb && put(rb, "renderbuffer", a[2] * a[3] * (FMT[a[1]] ?? 4), `${a[2]}x${a[3]}`));
+  wrap("renderbufferStorageMultisample", (a) => rb && put(rb, "renderbuffer", a[1] * a[3] * a[4] * (FMT[a[2]] ?? 4), `${a[3]}x${a[4]}@${a[1]}`));
+  const draw = (count, inst, mode) => { S.draws++; if (!count || !inst) S.zeroDraws++; S.instances += inst; S.vertices += count * inst; if (mode === 4) S.triangles += (count / 3) * inst; };
+  wrap("drawElements", (a) => draw(a[1], 1, a[0])); wrap("drawArrays", (a) => draw(a[2], 1, a[0]));
+  wrap("drawElementsInstanced", (a) => draw(a[1], a[4], a[0])); wrap("drawArraysInstanced", (a) => draw(a[2], a[3], a[0]));
+  wrap("linkProgram", () => S.programs++); wrap("useProgram", () => S.programSwitches++);
+  for (const n of Object.getOwnPropertyNames(P)) if (/^uniform(1|2|3|4|M)/.test(n)) wrap(n, () => S.uniforms++);
+  window.__glFrame = () => { const r = {}; for (const k of ["draws", "zeroDraws", "vertices", "instances", "triangles", "upload", "uploads", "programSwitches", "uniforms"]) { r[k] = S[k]; S[k] = 0; } return r; };
+})();

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { gpuOnlyTexture } from "../rendering/gpu";
 
 /** Tileable noise primitives shared by every procedural surface. */
 const TILE_NOISE = /* glsl */ `
@@ -261,7 +262,7 @@ export class TextureBaker {
       t.generateMipmaps = true;
       t.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
       t.needsUpdate = true;
-      return t;
+      return gpuOnlyTexture(t);
     };
     return { albedo: make(albedo), detail: make(detail) };
   }
