@@ -3,7 +3,7 @@ import { Noise, clamp, lerp, smoothstep } from "../core/Noise";
 import { Random, hashCombine, hashString } from "../core/Random";
 import { Landscape, type TerrainData } from "../terrain/TerrainGenerator";
 import { TerrainSampler } from "../terrain/TerrainSampler";
-import { PLANTS, type PlantCategory } from "../vegetation/plants/PlantSpecies";
+import { PLANTS, type PlantCategory, generatePlant } from "../vegetation/plants/PlantSpecies";
 import { TREES } from "../vegetation/trees/TreeSpecies";
 import { BIOMES, type Biome } from "./BiomeManager";
 import { type Ecology, SHRUB_ECOLOGY, type Site, TREE_ECOLOGY, suitability } from "./EcologicalRules";
@@ -84,6 +84,7 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
   const canopy = new Float32Array(nx * nz);
   const buckets = new Map<string, Bucket>();
   const counts: Record<string, number> = {};
+  const spans = new Map<string, [number, number]>();
   const solids = new SpatialHash(4);
   const dist = config.distribution;
   const span = Math.max(0.5, terrain.maxHeight - terrain.minHeight);
@@ -140,7 +141,7 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
   const trees = placeTrees();
   rasterCanopy();
   buildMask();
-  const plants = placeUnderstory();
+  const plants = placeUnderstory() + dressGlade();
 
   const groups: InstanceGroup[] = [];
   for (const [key, b] of buckets) {
@@ -158,11 +159,15 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
     const density = config.trees.density * dist.density;
     if (density <= 0) return placed;
     const stands = new Noise(hashCombine(seed, 23));
-    const choices = biome.trees.filter(([id]) => config.trees.species === "all" || config.trees.species === id || biome.trees.every(([t]) => t !== config.trees.species));
-    // Selecting a species that the biome lacks introduces it alongside the native stand.
-    if (config.trees.species !== "all" && !biome.trees.some(([id]) => id === config.trees.species)) choices.push([config.trees.species, 2.5]);
+    const picked = TREES[config.trees.species];
+    const wanted = picked && !picked.shrub ? picked.id : null;
+    const foreign = wanted && !biome.trees.some(([id]) => id === wanted) ? wanted : null;
+    // A native choice gives a pure stand; a foreign one is introduced alongside the native mix.
+    const choices: [string, number][] = foreign ? [...biome.trees, [foreign, 2.5]] : biome.trees.filter(([id]) => !wanted || id === wanted);
 
-    const habitats = choices.map(([id]): Ecology => ({ ...TREE_ECOLOGY[id], sun: [0.5, 2], density: 1, cluster: 0, patch: 1, spacing: 1, edge: 0, soil: "any" }));
+    // An introduced species ignores its climate preference (the user asked for it) but not the terrain.
+    const anyClimate: Pick<Ecology, "moisture" | "temperature"> = { moisture: [0.5, 1], temperature: [0.5, 1] };
+    const habitats = choices.map(([id]): Ecology => ({ ...TREE_ECOLOGY[id], ...(id === foreign ? anyClimate : {}), sun: [0.5, 2], density: 1, cluster: 0, patch: 1, spacing: 1, edge: 0, soil: "any" }));
     const params = choices.map(([id]) => treeParamsFor(config, id));
     const weights = new Float64Array(choices.length);
 
@@ -180,7 +185,7 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
       const yaw = random.range(0, 6.283);
       const variantRoll = random.next();
       const tint = random.next();
-      if (!inside && sampler.inside(x, z, 1)) continue;
+      if (!inside && sampler.inside(x, z, 0)) continue;
       const forest = land.forest(x, z, biome.cover);
       const open = biome.cover < 0.5 ? 0.012 : 0.005;
       const p = Math.max(forest, open * (1 - land.clearing(x, z)));
@@ -214,7 +219,8 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
       const vigour = lerp(0.8, 1.06, smoothstep(0.15, 0.95, forest));
       const size = clamp(vigour * (1 + sizeRoll * 0.24 * p0.sizeVariation), 0.35, 1.7);
       const crown = spec.radius * p0.width * size;
-      const reach = Math.max(1.5, crown * (inside ? 0.5 : 0.74)) * dist.spacing;
+      // Crowns saturate the canopy long before candidates run out, so sparse stands also need more room.
+      const reach = (Math.max(1.5, crown * (inside ? 0.5 : 0.74)) * dist.spacing) / Math.sqrt(Math.min(1, Math.max(0.05, density)));
       if (hash.blocked(x, z, reach, reach + 6)) continue;
       hash.add(x, z, reach);
 
@@ -225,7 +231,10 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
         y = Math.min(sampler.height(x - e, z), sampler.height(x + e, z), sampler.height(x, z - e), sampler.height(x, z + e)) + trunk * 0.1;
         solids.add(x, z, trunk * 1.25);
         placed.push({ x, z, r: crown, trunk });
-      } else y = land.height(x, z) - 0.4;
+      } else {
+        y = land.height(x, z) - 0.4;
+        if (y < waterLine - 0.25) continue;
+      }
       const variant = Math.floor(variantRoll * config.trees.variants) % Math.max(1, config.trees.variants);
       const stretch = size * lerp(0.93, 1.08, tint);
       const inst: [number, number, number, number] = [roll, tint, spec.flexibility / Math.max(0.6, size), size];
@@ -294,6 +303,89 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
       const j1 = Math.round(((t.z + reach) / depth + 0.5) * (nz - 1));
       for (let j = Math.max(0, j0); j <= Math.min(nz - 1, j1); j++) for (let i = Math.max(0, i0); i <= Math.min(nx - 1, i1); i++) mask[(j * nx + i) * 4] *= 0.45;
     }
+  }
+
+  // ------------------------------------------------------------ dead wood & glade
+
+  /** Lowers long dead wood until both ends touch the ground instead of hanging over hollows. */
+  function settle(id: string, variant: number, x: number, y: number, z: number, yaw: number, normal: [number, number, number], scale: number): number {
+    const key = `${id}:${variant}`;
+    let span = spans.get(key);
+    if (!span) {
+      const p = generatePlant(id, variant, config.seed + (config.plants.speciesSeed[id] ?? 0) * 977).lods[0].position;
+      let min = 0;
+      let max = 0;
+      for (let i = 0; i < p.length; i += 3) {
+        if (Math.abs(p[i + 2]) > 0.35) continue;
+        min = Math.min(min, p[i]);
+        max = Math.max(max, p[i]);
+      }
+      spans.set(key, (span = [min * 0.95, max * 0.95]));
+    }
+    // Same frame as `put`: the local x axis projected onto the ground plane.
+    const along = Math.cos(yaw) * normal[0] + Math.sin(yaw) * normal[2];
+    const ax = Math.cos(yaw) - normal[0] * along;
+    const ay = -normal[1] * along;
+    const az = Math.sin(yaw) - normal[2] * along;
+    const k = scale / Math.hypot(ax, ay, az);
+    let lift = 0;
+    for (const end of span) lift = Math.max(lift, y + ay * k * end - sampler.height(x + ax * k * end, z + az * k * end));
+    return y - Math.max(0, lift - 0.03 * scale);
+  }
+
+  /** A few composed groups around the central glade give the eye something close to rest on. */
+  function dressGlade(): number {
+    if (dist.clearing <= 0.5 || dist.density <= 0) return 0;
+    const random = new Random(hashCombine(seed, 331));
+    const p = config.plants;
+    const has = (id: string) => biome.plants.some(([name]) => name === id);
+    const ofKind = (category: PlantCategory) => biome.plants.map(([id]) => id).filter((id) => PLANTS[id].category === category);
+    const flowers = p.flower > 0 ? ofKind("flower") : [];
+    const ferns = p.fern > 0 ? ofKind("fern") : [];
+    let placed = 0;
+    const add = (id: string, x: number, z: number, scale: number) => {
+      if (!sampler.inside(x, z, 1) || excluded(x, z) || sampler.height(x, z) < waterLine + 0.1) return;
+      const spec = PLANTS[id];
+      const variant = Math.floor(random.next() * spec.variants);
+      const yaw = random.range(0, 6.283);
+      const y = sampler.height(x, z) - spec.sink * scale;
+      const rest = id === "log" ? settle(id, variant, x, y, z, yaw, sampler.normal(x, z, n3), scale) : y;
+      put(`plant:${id}:${variant}`, x, rest, z, yaw, spec.align, sampler.normal(x, z, n3), scale, scale, [random.next(), random.next(), spec.material === "plant" ? 1 : 0, 1]);
+      counts[id] = (counts[id] ?? 0) + 1;
+      placed++;
+    };
+    const scatter = (id: string, count: number, cx: number, cz: number, inner: number, outer: number, min: number, max: number) => {
+      for (let i = 0; i < count; i++) {
+        const a = random.range(0, 6.283);
+        const r = random.range(inner, outer);
+        add(id, cx + Math.cos(a) * r, cz + Math.sin(a) * r, random.range(min, max) * p.scale);
+      }
+    };
+    /** Thins the sward around a group so its stones, ferns and moss stay visible. */
+    const thinSward = (cx: number, cz: number, reach: number) => {
+      const cell = (v: number, size: number, n: number) => Math.max(0, Math.min(n - 1, Math.round((v / size + 0.5) * (n - 1))));
+      for (let j = cell(cz - reach, depth, nz); j <= cell(cz + reach, depth, nz); j++) {
+        for (let i = cell(cx - reach, width, nx); i <= cell(cx + reach, width, nx); i++) {
+          const d = Math.hypot((i / (nx - 1) - 0.5) * width - cx, (j / (nz - 1) - 0.5) * depth - cz) / reach;
+          mask[(j * nx + i) * 4] *= lerp(0.36, 1, smoothstep(0.35, 1, d));
+        }
+      }
+    };
+    // x, z, and whether the group is anchored by a boulder.
+    for (const [sx, sz, anchor] of [[-12.5, 19, 1], [-3.2, 24.5, 0], [2.5, 15, 1], [-4, 2, 1], [14, -7, 1]]) {
+      const cx = sx + random.spread(1.2);
+      const cz = sz + random.spread(1.2);
+      thinSward(cx, cz, anchor ? 3.4 : 2.4);
+      if (p.rocks > 0 && has("stone")) {
+        if (anchor && has("boulder")) add("boulder", cx, cz, random.range(1, 1.6));
+        scatter("stone", 4, cx, cz, 0.6, 1.8, 0.3, 0.65);
+      }
+      if (ferns.length && anchor) scatter(ferns[0], 5, cx, cz, 0.9, 2, 0.7, 1.05);
+      if (flowers.length) scatter(flowers[Math.floor(random.next() * flowers.length)], 18, cx, cz, 0.7, 3.4, 1.1, 1.45);
+      if (p.cover > 0 && has("moss") && anchor) scatter("moss", 4, cx, cz, 0.4, 1.1, 0.7, 1.2);
+    }
+    if (p.debris > 0 && has("log")) add("log", -7.5, 12, 1);
+    return placed;
   }
 
   // ------------------------------------------------------------ understory layers
@@ -378,8 +470,11 @@ export function distribute(config: EngineConfig, terrain: TerrainData): Distribu
           if (radius > 0) solids.add(x, z, radius);
           const variant = Math.floor(random.next() * layer.variants) % Math.max(1, layer.variants);
           const y = sampler.height(x, z) - layer.sink * scale;
-          const flex = layer.key === "tree" ? TREES[layer.id].flexibility : 1;
-          put(`${layer.key}:${layer.id}:${variant}`, x, y, z, random.range(0, 6.283), layer.align, sampler.normal(x, z, n3), scale, scale * lerp(0.88, 1.12, random.next()), [random.next(), random.next(), flex, site.sun]);
+          // Only living foliage bends; stones and dead wood (and their shadows) stay put.
+          const flex = layer.key === "tree" ? TREES[layer.id].flexibility : PLANTS[layer.id].material === "plant" ? 1 : 0;
+          const yaw = random.range(0, 6.283);
+          const rest = layer.id === "log" || layer.id === "branch" ? settle(layer.id, variant, x, y, z, yaw, sampler.normal(x, z, n3), scale) : y;
+          put(`${layer.key}:${layer.id}:${variant}`, x, rest, z, yaw, layer.align, sampler.normal(x, z, n3), scale, scale * lerp(0.88, 1.12, random.next()), [random.next(), random.next(), flex, site.sun]);
           counts[layer.id] = (counts[layer.id] ?? 0) + 1;
           placed++;
         }

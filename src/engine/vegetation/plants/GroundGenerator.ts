@@ -130,29 +130,37 @@ export function buildCover(b: MeshBuilder, random: Random, detail: number, o: { 
   }
 }
 
-/** Cushion moss: a low displaced dome with dense, soft shading normals. */
+/** Moss as a colony of small lumpy cushions rather than one smooth disc. */
 export function buildMoss(b: MeshBuilder, random: Random, detail: number) {
   const noise = new Noise(Math.floor(random.next() * 1e9));
-  const rings = detail ? 4 : 8;
-  const sides = detail ? 9 : 20;
-  let previous = -1;
-  for (let r = 0; r <= rings; r++) {
-    const t = r / rings;
-    const first = b.count;
-    for (let s = 0; s <= sides; s++) {
-      const a = ((s % sides) / sides) * Math.PI * 2;
-      const c = Math.cos(a);
-      const z = Math.sin(a);
-      const edge = 1 + noise.noise3(c * 1.8, z * 1.8, 1) * 0.36;
-      const rr = Math.sin(t * 1.571) * 0.5 * edge;
-      const lump = noise.noise3(c * rr * 9, z * rr * 9, 4) * 0.028 + noise.noise3(c * rr * 24, z * rr * 24, 9) * 0.012;
-      const y = Math.cos(t * 1.571) * 0.12 + lump * (1 - t * 0.6) - t * t * 0.045;
-      const n = norm([c * t * 1.1 + noise.noise3(c * rr * 24, z * rr * 24, 2) * 0.4, 1, z * t * 1.1 + noise.noise3(c * rr * 24, z * rr * 24, 6) * 0.4]);
-      const g = random.range(0.85, 1.15) * (0.85 + lump * 9);
-      b.vertex([c * rr, y, z * rr], n, c * rr * 4, z * rr * 4, STILL, [lerp(1, 0.5, t), 1, 1, random.next()], [0.082 * g, 0.12 * g, 0.022 * g]);
+  const cushions = detail ? 7 : 11;
+  const rings = detail ? 2 : 4;
+  const sides = detail ? 7 : 11;
+  for (let k = 0; k < cushions; k++) {
+    const turn = k * 2.399 + random.spread(0.5);
+    const reach = k === 0 ? 0 : Math.sqrt(k / cushions) * 0.4;
+    const cx = Math.cos(turn) * reach;
+    const cz = Math.sin(turn) * reach;
+    const radius = random.range(0.07, 0.17) * (1 - reach * 0.6);
+    const tone = random.range(0.7, 1.25);
+    let previous = -1;
+    for (let r = 0; r <= rings; r++) {
+      const t = r / rings;
+      const first = b.count;
+      for (let s = 0; s <= sides; s++) {
+        const a = ((s % sides) / sides) * Math.PI * 2;
+        const c = Math.cos(a);
+        const z = Math.sin(a);
+        const rr = Math.sin(t * 1.571) * radius * (1 + noise.noise3(c * 1.8 + k, z * 1.8, 1) * 0.4);
+        const lump = noise.noise3((cx + c * rr) * 38, (cz + z * rr) * 38, 4) * radius * 0.16;
+        const y = Math.cos(t * 1.571) * radius * 0.5 + lump - t * t * 0.02;
+        const n = norm([c * t * 1.2 + noise.noise3(c * rr * 70, z * rr * 70, 2) * 0.5, 1, z * t * 1.2 + noise.noise3(c * rr * 70, z * rr * 70, 6) * 0.5]);
+        const g = tone * (0.85 + (lump / radius) * 1.5) * (1 - t * 0.35);
+        b.vertex([cx + c * rr, y, cz + z * rr], n, c * rr * 4, z * rr * 4, STILL, [lerp(1, 0.45, t), 1, 1, random.next()], [0.062 * g, 0.092 * g, 0.018 * g]);
+      }
+      if (previous >= 0) for (let s = 0; s < sides; s++) b.quad(previous + s, previous + s + 1, first + s + 1, first + s);
+      previous = first;
     }
-    if (previous >= 0) for (let s = 0; s < sides; s++) b.quad(previous + s, previous + s + 1, first + s + 1, first + s);
-    previous = first;
   }
 }
 

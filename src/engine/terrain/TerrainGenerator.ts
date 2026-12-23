@@ -84,7 +84,9 @@ export class Landscape {
     const far = smoothstep(210, 1150, dist);
     const range = this.noise.ridged(x * 0.0017 + 2, z * 0.0017 - 6, 5, 0.48);
     const swell = this.noise.fbm(x * 0.004, z * 0.004 + 60, 3) * 0.5 + 0.5;
-    h += far * (18 + swell * 42 + range * range * 330 * t.mountains);
+    // Crags and gullies break the ranges up so peaks do not read as identical cones.
+    const crag = this.noise.ridged(x * 0.0063 - 5, z * 0.0063 + 11, 4, 0.5);
+    h += far * (18 + swell * 42 + (Math.pow(range, 1.5) * 290 + range * crag * 110) * t.mountains);
     return h;
   }
 }

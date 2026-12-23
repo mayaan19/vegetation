@@ -150,12 +150,14 @@ export class InstancePool {
     const spans = this.levels.map((level) => {
       const far = Math.max(this.reach(level, state), previousFar);
       const band = Math.min(level.band, far * 0.4);
-      const near = previousFar;
-      level.fade.value.set(previousFar - previousBand, previousFar, far - band, far);
-      const span = { near: near - previousBand, far };
+      const near = previousFar - previousBand;
+      // Overlapping cross-fade: the incoming level dithers in while the outgoing one is still solid,
+      // and only then does the outgoing one dither out. Complementary dithering of two meshes whose
+      // leaf gaps differ let the sky through both, which read as smeared, see-through trees.
+      level.fade.value.set(near, near + previousBand * 0.5, far - band * 0.5, far);
       previousFar = far;
       previousBand = band;
-      return span;
+      return { near, far };
     });
     const last = spans[spans.length - 1].far;
     for (const l of this.layers) l.count = 0;
@@ -171,7 +173,9 @@ export class InstancePool {
       const spread = cells[i * 4 + 3];
       const dx = x - state.x;
       const dz = z - state.z;
-      const d = Math.sqrt(dx * dx + dz * dz);
+      // True 3D distance, so a view from high above drops to impostors instead of full meshes.
+      const dy = cells[i * 4 + 1] - state.y;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
       if (d - spread > last && d - spread > shadowRange) continue;
       const bound = spread + Math.max(radius, height * 0.5) + 0.5;
       let inside = true;

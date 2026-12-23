@@ -129,6 +129,8 @@ export class VegetationEngine {
   private distribution: Distribution | null = null;
   private heightmap: HeightmapSource | undefined;
   private cleared = false;
+  private terrainDirty = false;
+  private settled = false;
   private build = 0;
   private running = true;
   private frame = 0;
@@ -207,6 +209,15 @@ export class VegetationEngine {
     return cloneConfig(this.config);
   }
 
+  /** Replaces the whole configuration (presets, reset, randomize) and rebuilds the world. */
+  load(config: EngineConfig) {
+    this.config = cloneConfig(config);
+    this.heightmap = undefined;
+    this.cleared = false;
+    this.applyLive();
+    void this.rebuild("terrain");
+  }
+
   generateTerrain() {
     void this.rebuild("terrain");
   }
@@ -230,7 +241,7 @@ export class VegetationEngine {
   }
 
   clearVegetation() {
-    this.build++;
+    // Deliberately leaves `build` alone: a terrain rebuild in flight must still land.
     this.cleared = true;
     this.clearPools();
     this.distribution = null;
@@ -271,7 +282,36 @@ export class VegetationEngine {
 
   setView(id: string, animate = true) {
     const view = VIEWPOINTS.find((v) => v.id === id);
-    if (view && this.sampler) this.controls.setView(view, this.sampler, animate);
+    if (!view || !this.sampler) return;
+    const [x, z] = this.clearSpot(view.eye[0], view.eye[1], view.eye[2]);
+    this.controls.setView({ ...view, eye: [x, z, view.eye[2]] }, this.sampler, animate);
+  }
+
+  /** Nudges a preset camera out of any bush or trunk that this particular world grew there. */
+  private clearSpot(x: number, z: number, eye: number): [number, number] {
+    const near: [number, number, number][] = [];
+    for (const { group } of this.pools) {
+      if (group.kind === "vine") continue;
+      const tree = group.kind === "tree" ? TREES[group.species] : null;
+      const plant = tree ? undefined : [...this.plants].find(([k]) => k.startsWith(`${group.species}:${group.variant}:`))?.[1];
+      const radius = tree ? (tree.shrub || tree.id === "sapling" ? tree.radius : tree.trunkRadius + 1.2) : (plant?.size.radius ?? 0);
+      const height = tree ? tree.height : (plant?.size.height ?? 0);
+      if (height < eye * 0.6) continue;
+      const m = group.matrices;
+      for (let i = 0; i < group.count; i++) {
+        const px = m[i * 16 + 12];
+        const pz = m[i * 16 + 14];
+        if (Math.abs(px - x) < 12 && Math.abs(pz - z) < 12) near.push([px, pz, radius * Math.hypot(m[i * 16 + 4], m[i * 16 + 5], m[i * 16 + 6])]);
+      }
+    }
+    for (let ring = 0; ring <= 12; ring++) {
+      for (let k = 0; k < 8; k++) {
+        const cx = x + Math.cos((k / 8) * 6.283) * ring * 0.6;
+        const cz = z + Math.sin((k / 8) * 6.283) * ring * 0.6;
+        if (near.every(([px, pz, r]) => Math.hypot(px - cx, pz - cz) > r + 0.5)) return [cx, cz];
+      }
+    }
+    return [x, z];
   }
 
   aimZone(radius: number, strength: number): Zone | null {
@@ -359,7 +399,11 @@ export class VegetationEngine {
       s.detail.dispose();
     }
     this.shared.uNoise.value.dispose();
+    this.quad.dispose();
+    this.depth.wood.dispose();
+    this.depth.plant.dispose();
     this.renderer.dispose();
+    this.renderer.forceContextLoss();
     this.renderer.domElement.remove();
   }
 
@@ -430,14 +474,17 @@ export class VegetationEngine {
   // ----------------------------------------------------------------- generation
 
   private async rebuild(scope: Scope) {
+    // A newer request supersedes this one, so pending terrain work is remembered until it lands.
+    if (scope === "terrain") this.terrainDirty = true;
     const token = ++this.build;
     const stale = () => token !== this.build || !this.running;
     const config = cloneConfig(this.config);
     try {
-      if (scope === "terrain" || !this.terrainData) {
+      if (this.terrainDirty || !this.terrainData) {
         this.progress(config.terrain.erosion > 0 ? "Eroding the landscape" : "Shaping the landscape", 0.04);
         const data = await this.workers.run({ type: "terrain", config, source: this.heightmap });
         if (stale()) return;
+        this.terrainDirty = false;
         this.terrainData = data;
         this.terrain.setTerrain(data, config);
         this.sampler = new TerrainSampler(data);
@@ -448,15 +495,19 @@ export class VegetationEngine {
           this.controls.setView(VIEWPOINTS[0], this.sampler, false);
         }
       }
-      if (this.cleared) {
-        this.clearVegetation();
-        return;
+      if (!this.cleared) {
+        this.progress("Reading soil, slope and shade", 0.16);
+        const result = await this.workers.run({ type: "distribute", config, terrain: this.terrainData! });
+        if (stale()) return;
+        await this.grow(result, config, stale);
+        if (stale()) return;
+        if (!this.settled) {
+          this.settled = true;
+          this.setView(VIEWPOINTS[0].id, false);
+        }
       }
-      this.progress("Reading soil, slope and shade", 0.16);
-      const result = await this.workers.run({ type: "distribute", config, terrain: this.terrainData });
-      if (stale()) return;
-      await this.grow(result, config, stale);
-      if (stale()) return;
+      // Clear may have been pressed while the terrain or layout was still being computed.
+      if (this.cleared) this.clearVegetation();
       this.progress("", 1);
       this.events.onReady?.();
     } catch (error) {
@@ -505,7 +556,7 @@ export class VegetationEngine {
         this.progress(`Growing ${name.toLowerCase()}`, 0.24 + 0.74 * (done / missing.length));
       }),
     );
-    if (stale()) return;
+    if (stale() || this.cleared) return;
 
     this.clearPools();
     this.distribution = result;
@@ -529,6 +580,13 @@ export class VegetationEngine {
         this.plants.delete(k);
       }
     }
+    // Leaf atlases are large; keep only those the current forest still samples.
+    const used = new Set([...this.trees.values()].map((a) => TREES[a.variant.species].leaf ?? "beech"));
+    for (const [id, atlas] of this.atlases) {
+      if (used.has(id)) continue;
+      atlas.dispose();
+      this.atlases.delete(id);
+    }
     this.cullDirty = true;
     this.shadowDirty = 2;
   }
@@ -536,7 +594,8 @@ export class VegetationEngine {
   private assetKey(g: InstanceGroup, config: EngineConfig): string {
     if (g.kind === "plant") return `${g.species}:${g.variant}:${config.seed}:${config.plants.speciesSeed[g.species] ?? 0}`;
     const { leafHue: _h, sizeVariation: _s, ...shape } = treeParamsFor(config, g.species);
-    return `${g.species}:${g.variant}:${config.seed}:${JSON.stringify(shape)}`;
+    // Bark moss is baked into the asset, so biomes with different moss must not share it.
+    return `${g.species}:${g.variant}:${config.seed}:${BIOMES[config.biome].ground.moss}:${JSON.stringify(shape)}`;
   }
 
   private atlas(id: string): LeafAtlas {

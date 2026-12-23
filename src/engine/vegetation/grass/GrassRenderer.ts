@@ -77,7 +77,8 @@ const GRASS_POSITION = /* glsl */ `
   int kind = mask.g > 0.32 + pick * 0.3 ? 2 : ( macro.x > pick ? 1 : 0 );
   vec4 shape = uGrassShape[ kind ]; vec4 habit = uGrassHabit[ kind ];
 
-  float dist = distance( cameraPosition.xz, xz );
+  float rootY = nfHeight( xz );
+  float dist = distance( cameraPosition, vec3( xz.x, rootY, xz.y ) );
   // Continuous thinning with distance; survivors widen to conserve coverage.
   float keep = 1.0 / ( 1.0 + pow( max( 0.0, dist - 5.0 ) / 13.0, 1.55 ) );
   float inside = step( abs( xz.x ), uTerrain.x * 0.5 - 0.5 ) * step( abs( xz.y ), uTerrain.y * 0.5 - 0.5 );
@@ -90,14 +91,16 @@ const GRASS_POSITION = /* glsl */ `
   float vigour = mix( 1.0, 0.5 + clumpId * 1.0, habit.z ) * mix( 0.78, 1.2, fine.r );
   float h = shape.x * mix( 0.55, 1.15, aBlade.y ) * vigour * mix( 0.5, 1.0, smoothstep( 0.0, 0.5, mask.r ) ) * alive;
   bool head = fract( aBlade.z * 13.7 + aBlade.y * 3.1 ) < habit.y;
-  if ( head ) h *= 1.3;
+  if ( head ) h *= 1.15;
+  // Blades right against the lens would slash across the whole frame; let them duck.
+  h *= mix( 0.3, 1.0, smoothstep( 0.25, 1.4, distance( cameraPosition, vec3( xz.x, rootY + h * 0.6, xz.y ) ) ) );
 
   float around = mix( aBlade.z * 6.2832, clumpId * 6.2832 + ( aBlade.z - 0.5 ) * 2.6, 0.55 );
   vec2 facing = vec2( cos( around ), sin( around ) );
   vec2 outward = normalize( xz - clump + facing * 0.02 );
   vec2 lean = normalize( facing + outward * 0.8 ) * shape.z * mix( 0.35, 1.35, rnd ) * ( head ? 0.35 : 1.0 );
 
-  vec3 root = vec3( xz.x, nfHeight( xz ), xz.y );
+  vec3 root = vec3( xz.x, rootY, xz.y );
   vec3 gn = normalize( vec3( surf.x * 2.0 - 1.0, 0.0, surf.y * 2.0 - 1.0 ) + vec3( 0.0, sqrt( max( 0.05, 1.0 - dot( surf.xy * 2.0 - 1.0, surf.xy * 2.0 - 1.0 ) ) ), 0.0 ) );
 
   // Wind bends the blade as a cantilever: root fixed, tip free, short blades stiffer.
@@ -125,7 +128,7 @@ const GRASS_POSITION = /* glsl */ `
   across = normalize( mix( across, screen, 0.42 + 0.4 * smoothstep( 12.0, 45.0, dist ) ) );
 
   float w = shape.y * mix( 0.7, 1.2, rnd ) * inversesqrt( max( 0.03, keep ) );
-  float taper = head ? ( t > 0.55 ? 0.62 : 0.24 ) : ( 1.0 - pow( t, 2.4 ) ) * mix( 0.72, 1.0, smoothstep( 0.0, 0.3, t ) );
+  float taper = head ? ( t > 0.7 ? 0.45 : 0.16 ) : ( 1.0 - pow( t, 2.4 ) ) * mix( 0.72, 1.0, smoothstep( 0.0, 0.3, t ) );
   float minW = dist * uPixel * 0.62;
   w = max( w, minW ) * taper * step( 0.001, alive );
   p += across * side * w * 0.5;
@@ -139,8 +142,9 @@ const GRASS_POSITION = /* glsl */ `
   n = normalize( mix( n, normalize( gn + vec3( bend.x, 0.0, bend.y ) * 0.3 ), flatten ) );
   vNormal = normalize( mat3( viewMatrix ) * n );
 
-  float dry = saturate( macro.y + ( rnd - 0.5 ) * 0.55 * uLook.z );
-  float bright = macro.z * mix( 0.82, 1.2, mix( 0.5, aBlade.y, saturate( uLook.z ) ) );
+  float vary = uLook.z * uLook2.w;
+  float dry = saturate( macro.y + ( rnd - 0.5 ) * 0.55 * vary );
+  float bright = macro.z * mix( 0.82, 1.2, mix( 0.5, aBlade.y, saturate( vary ) ) );
   vRoot = mix( uGrassRoot[ kind ], uGrassDry[ kind ] * 0.34, dry * 0.62 ) * bright * uGrassTint;
   vTip = mix( uGrassTip[ kind ], uGrassDry[ kind ], dry * 0.72 ) * bright * uGrassTint;
   vHead = vec4( uGrassHead[ kind ] * mix( 0.8, 1.2, rnd ), head ? 1.0 : 0.0 );
@@ -196,6 +200,7 @@ export class GrassRenderer {
     const end = 105 * config.performance.grassDistance;
     u.uGrassRange.value.set(end, end * 0.68, g.density * config.distribution.density, g.randomness);
     u.uLook2.value.z = g.dryness;
+    u.uLook2.value.w = g.colorVariation;
     this.virtualBlades = Math.round((config.terrain.width * config.terrain.depth * BLADES * g.density) / (TILE * TILE));
   }
 
@@ -216,10 +221,10 @@ export class GrassRenderer {
         for (let i = i0; i <= i1; i++) {
           const x = i * TILE;
           const z = j * TILE;
-          const d = Math.hypot(x - cx, z - cz);
+          const y = sampler.height(x, z);
+          const d = Math.hypot(x - cx, y - camera.position.y, z - cz);
           if (d > end + TILE) continue;
           if (culling) {
-            const y = sampler.height(x, z);
             this.box.min.set(x - TILE * 0.75, y - 1.8, z - TILE * 0.75);
             this.box.max.set(x + TILE * 0.75, y + 2.8, z + TILE * 0.75);
             if (!this.frustum.intersectsBox(this.box)) continue;
@@ -263,10 +268,11 @@ export class GrassRenderer {
       color: /* glsl */ `
         float nfT = vBlade.x;
         vec3 nfC = mix( vRoot, vTip, smoothstep( 0.0, 0.95, nfT ) );
-        nfC *= 1.0 - 0.13 * ( 1.0 - abs( vBlade.y ) );
-        nfC = mix( nfC, vHead.rgb, vHead.a * smoothstep( 0.45, 0.62, nfT ) );
+        // A pale midrib keeps blades close to the camera from reading as flat ribbons.
+        nfC *= 0.9 + 0.1 * abs( vBlade.y ) + 0.2 * ( 1.0 - smoothstep( 0.0, 0.3, abs( vBlade.y ) ) );
+        nfC = mix( nfC, vHead.rgb, vHead.a * smoothstep( 0.62, 0.76, nfT ) );
         diffuseColor.rgb = nfGrade( nfC );`,
-      light: "nfAO = mix( 1.0, mix( 0.2, 1.0, smoothstep( 0.0, 0.72, vBlade.x ) ), vBlade.w ) * vBlade.z; nfTrans = 0.9 * smoothstep( 0.0, 0.5, vBlade.x ); nfGloss = 0.32;",
+      light: "nfAO = mix( 1.0, mix( 0.36, 1.0, smoothstep( 0.0, 0.72, vBlade.x ) ), vBlade.w ) * vBlade.z; nfTrans = 0.9 * smoothstep( 0.0, 0.5, vBlade.x ); nfGloss = 0.32;",
       afterLight: "reflectedLight.indirectDiffuse *= nfAO; reflectedLight.directDiffuse *= mix( 0.5, 1.0, nfAO );",
     });
   }

@@ -162,8 +162,8 @@ vec4 layer( vec2 uv, int id ) {
     float ring = fbm( uv, vec2( 2.0, 14.0 ), 7.0, 4 ); float lichen = smoothstep( 0.1, 0.3, fbm( uv, vec2( 5.0, 4.0 ), 8.0, 5 ) );
     float grit = fbm( uv, vec2( 64.0, 90.0 ), 31.0, 3 ); float pock = smoothstep( 0.24, 0.1, voro( uv * vec2( 22.0, 30.0 ), vec2( 22.0, 30.0 ), 33.0 ).x );
     float fold = smoothstep( 0.05, 0.0, abs( fbm( uv, vec2( 1.0, 9.0 ), 35.0, 4 ) ) );
-    vec3 c = vec3( 0.5 + ring * 0.2 + fine * 0.26 + macro * 0.26 + grit * 0.22 - pock * 0.12 - fold * 0.09 ); c = mix( c, c * vec3( 0.95, 1.0, 0.8 ) + 0.06, lichen * 0.7 );
-    return vec4( c, 0.5 + ring * 0.22 + fine * 0.22 + grit * 0.16 + lichen * 0.08 - pock * 0.2 - fold * 0.16 );
+    vec3 c = vec3( 0.52 + ring * 0.07 + fine * 0.1 + macro * 0.22 + grit * 0.07 - pock * 0.08 - fold * 0.07 ); c = mix( c, c * vec3( 0.95, 1.0, 0.8 ) + 0.06, lichen * 0.7 );
+    return vec4( c, 0.5 + ring * 0.07 + fine * 0.08 + grit * 0.05 + lichen * 0.06 - pock * 0.12 - fold * 0.12 );
   }
   if ( id == 4 ) {
     vec3 v = voro( ( uv + wav * 0.02 ) * vec2( 14.0, 13.0 ), vec2( 14.0, 13.0 ), 11.0 ); float s = smoothstep( 0.0, 0.2, v.y - v.x );

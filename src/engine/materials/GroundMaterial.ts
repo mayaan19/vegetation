@@ -105,10 +105,13 @@ export function createGroundMaterial(shared: SharedUniforms, arrays: SurfaceArra
       float nfWet = max( nfMask.a, 1.0 - smoothstep( 0.0, 0.5, vNFWorld.y - uWaterLevel ) );
       nfAlb.rgb *= mix( 1.0, 0.55, nfWet );
       float nfUnder = nfCover * ( 1.0 - nfFar );
+      nfAlb.rgb = mix( nfAlb.rgb, nfSward * 0.55, nfUnder * 0.6 * ( 1.0 - nfRockW ) );
+      ${backdrop ? "nfAlb.rgb = mix( nfAlb.rgb, vec3( 0.62, 0.66, 0.72 ), smoothstep( 150.0, 235.0, vNFWorld.y + ( nfBroad.g - 0.5 ) * 140.0 + ( nfFine.r - 0.5 ) * 60.0 ) * smoothstep( 0.45, 0.75, nfGN.y ) );" : ""}
       diffuseColor.rgb = nfGrade( nfAlb.rgb );`,
     fragmentNormal: /* glsl */ `
       {
-        vec2 d = ( nfDet.xy * 2.0 - 1.0 ) * ( 1.0 - smoothstep( 25.0, 110.0, nfDist ) * 0.85 );
+        // Under a sward the thatch relief is mostly hidden; at full strength it read as a woven zig-zag.
+        vec2 d = ( nfDet.xy * 2.0 - 1.0 ) * ( 1.0 - smoothstep( 25.0, 110.0, nfDist ) * 0.85 ) * ( 1.0 - nfMask.r * 0.75 );
         normal = normalize( normal + mat3( viewMatrix ) * vec3( d.x, 0.0, d.y ) * 1.35 );
       }`,
     roughness: "roughnessFactor = clamp( mix( 1.0, 0.34, nfWet * 0.85 ) * uLook2.x, 0.12, 1.0 );",

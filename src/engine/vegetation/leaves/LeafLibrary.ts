@@ -70,7 +70,7 @@ export const LEAVES: Record<string, LeafType> = Object.fromEntries(
     leaf("fir", "needle", { aspect: 0.06, size: 0.1, count: 460, arrangement: "flat", summer: [0.038, 0.078, 0.042], spring: [0.09, 0.15, 0.05], twig: [0.1, 0.075, 0.05], evergreen: true, gloss: 0.35, translucency: 0.25 }),
     leaf("pine", "needle", { aspect: 0.022, size: 0.25, count: 420, arrangement: "tuft", summer: [0.062, 0.1, 0.046], spring: [0.09, 0.14, 0.05], twig: [0.16, 0.09, 0.045], evergreen: true, gloss: 0.3, translucency: 0.3 }),
     leaf("cedar", "needle", { aspect: 0.045, size: 0.08, count: 560, arrangement: "tuft", summer: [0.052, 0.092, 0.058], spring: [0.075, 0.12, 0.066], twig: [0.12, 0.09, 0.06], evergreen: true, gloss: 0.25, translucency: 0.25 }),
-    leaf("cypress", "scale", { aspect: 0.4, size: 0.05, count: 420, arrangement: "scale", summer: [0.034, 0.062, 0.026], spring: [0.05, 0.085, 0.03], twig: [0.09, 0.07, 0.04], evergreen: true, gloss: 0.2, translucency: 0.2 }),
+    leaf("cypress", "scale", { aspect: 0.4, size: 0.05, count: 420, arrangement: "scale", summer: [0.055, 0.094, 0.036], spring: [0.07, 0.115, 0.042], twig: [0.09, 0.07, 0.04], evergreen: true, gloss: 0.2, translucency: 0.2 }),
     leaf("palm", "lanceolate", { aspect: 0.055, size: 0.48, count: 66, arrangement: "frond", summer: [0.082, 0.128, 0.034], autumn: [0.2, 0.16, 0.05], twig: [0.15, 0.17, 0.05], evergreen: true, gloss: 0.6, translucency: 0.7 }),
     leaf("hazel", "round", { aspect: 0.84, size: 0.163, count: 42, teeth: 0.07, summer: [0.1, 0.16, 0.036], autumn: [0.52, 0.34, 0.05] }),
     leaf("box", "oval", { aspect: 0.55, size: 0.125, count: 64, arrangement: "opposite", summer: [0.052, 0.094, 0.026], spring: [0.12, 0.19, 0.04], evergreen: true, gloss: 0.6, translucency: 0.6 }),

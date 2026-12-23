@@ -1,1 +1,24 @@
 @import "tailwindcss";
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: #0b0f0b;
+}
+
+body {
+  overflow: hidden;
+  font-family: ui-sans-serif, system-ui, sans-serif;
+}
+
+input[type="range"] {
+  height: 18px;
+  accent-color: #a3e635;
+}
+
+select,
+input {
+  color-scheme: dark;
+}

@@ -171,11 +171,19 @@ export function createImpostorMaterial(shared: SharedUniforms, impostor: Imposto
       }`,
     fragmentPars: `varying vec4 vInst; varying vec2 vCard; varying vec4 vCells; varying mat3 vLocal; uniform sampler2D uImpColor; uniform sampler2D uImpNormal; ${LEAF_GLSL} ${OCT}`,
     color: /* glsl */ `
-      float nfPick = nfDither( gl_FragCoord.yx + 37.0 ) < smoothstep( 0.2, 0.8, vCells.z ) ? vCells.y : vCells.x;
-      vec2 nfUv = ( vec2( nfPick, vCells.w ) + clamp( vCard, 0.004, 0.996 ) ) / vec2( ${VIEWS.toFixed(1)}, 2.0 );
-      vec2 nfDx = dFdx( vCard ) / vec2( ${VIEWS.toFixed(1)}, 2.0 ), nfDy = dFdy( vCard ) / vec2( ${VIEWS.toFixed(1)}, 2.0 );
-      vec4 nfT = textureGrad( uImpColor, nfUv, nfDx, nfDy );
-      vec4 nfN = textureGrad( uImpNormal, nfUv, nfDx, nfDy );
+      vec2 nfSheet = vec2( ${VIEWS.toFixed(1)}, 2.0 );
+      vec2 nfLocal = clamp( vCard, 0.004, 0.996 );
+      vec2 nfDx = dFdx( vCard ) / nfSheet, nfDy = dFdy( vCard ) / nfSheet;
+      vec2 nfUvA = ( vec2( vCells.x, vCells.w ) + nfLocal ) / nfSheet, nfUvB = ( vec2( vCells.y, vCells.w ) + nfLocal ) / nfSheet;
+      // Neighbouring views are blended by coverage, not dithered, so turning never stipples the crown.
+      vec4 nfTa = textureGrad( uImpColor, nfUvA, nfDx, nfDy ), nfTb = textureGrad( uImpColor, nfUvB, nfDx, nfDy );
+      vec4 nfNa = textureGrad( uImpNormal, nfUvA, nfDx, nfDy ), nfNb = textureGrad( uImpNormal, nfUvB, nfDx, nfDy );
+      float nfBlend = smoothstep( 0.25, 0.75, vCells.z );
+      float nfWa = nfTa.a * ( 1.0 - nfBlend ), nfWb = nfTb.a * nfBlend;
+      float nfSum = max( nfWa + nfWb, 1e-4 );
+      vec4 nfT = vec4( ( nfTa.rgb * nfWa + nfTb.rgb * nfWb ) / nfSum, mix( nfTa.a, nfTb.a, nfBlend ) );
+      vec4 nfN = ( nfNa * nfWa + nfNb * nfWb ) / nfSum;
+      vec3 nfObjectNormal = normalize( octDecode( nfNa.xy ) * nfWa + octDecode( nfNb.xy ) * nfWb + vec3( 0.0, 1e-4, 0.0 ) );
       vec2 nfPx = nfDx * vec2( textureSize( uImpColor, 0 ) );
       float nfMip = max( 0.0, log2( max( 1e-3, length( nfPx ) ) ) );
       vec3 nfC = nfT.rgb * nfT.rgb;
@@ -183,7 +191,7 @@ export function createImpostorMaterial(shared: SharedUniforms, impostor: Imposto
       diffuseColor.rgb = nfGrade( mix( nfC, nfLeaf, nfN.a ) );
       float nfThin = uLeafTraits.x < 0.5 ? smoothstep( 0.8, 1.0, uLook.x ) * 0.3 * nfN.a : 0.0;
       diffuseColor.a = nfT.a * ( 1.0 + nfMip * 0.2 ) - nfThin;`,
-    fragmentNormal: "normal = normalize( mat3( viewMatrix ) * ( vLocal * octDecode( nfN.xy ) ) );",
+    fragmentNormal: "normal = normalize( mat3( viewMatrix ) * ( vLocal * nfObjectNormal ) );",
     light: "nfTrans = uLeafTraits.z * nfN.a * 0.85; nfGloss = uLeafTraits.y * 0.4; nfAO = nfN.b;",
     afterLight: "reflectedLight.indirectDiffuse *= nfN.b * mix( 0.8, 1.0, nfN.b ); reflectedLight.directDiffuse *= mix( 0.62, 1.0, nfN.b );",
   });

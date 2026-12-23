@@ -283,8 +283,13 @@ export function createRockMaterial(shared: SharedUniforms, ground: SurfaceArrays
       vec4 nfT = nfTx * nfW.x + nfTy * nfW.y + nfTz * nfW.z;
       vec4 nfDx = texture( uGroundDetail, vec3( nfP.zy, 2.0 ) ), nfDy = texture( uGroundDetail, vec3( nfP.xz, 2.0 ) ), nfDz = texture( uGroundDetail, vec3( nfP.xy, 2.0 ) );
       vec4 nfNo = texture( uNoise, vNFWorld.xz * 0.17 + vNFWorld.y * 0.11 );
-      vec3 nfC = uRockColor * nfT.rgb * 2.0 * mix( 0.78, 1.22, vInst.y ) * mix( vec3( 1.05, 1.0, 0.93 ), vec3( 0.95, 1.0, 1.04 ), vInst.x );
-      float nfMoss = smoothstep( 0.45, 0.68, vRockN.y * 0.45 + nfNo.r * 0.62 + ( nfT.a - 0.5 ) * 0.3 - 0.14 ) * uRockMoss * uLook2.y;
+      vec3 nfC = uRockColor * nfT.rgb * 2.2 * mix( 0.78, 1.22, vInst.y ) * mix( vec3( 1.05, 1.0, 0.93 ), vec3( 0.95, 1.0, 1.04 ), vInst.x );
+      // Grain, dark weathering streaks and pale lichen rosettes break up the smooth faces.
+      vec4 nfGrain = texture( uNoise, nfP.xz * 0.9 + nfP.y * 0.7 );
+      nfC *= 0.45 + nfGrain.a * 1.1;
+      nfC *= mix( 1.0, 0.6, smoothstep( 0.55, 0.72, texture( uNoise, vec2( nfP.x + nfP.z, nfP.y * 0.25 ) * 0.7 ).g ) );
+      nfC = mix( nfC, vec3( 0.2, 0.22, 0.15 ) * ( 0.6 + nfGrain.r ), smoothstep( 0.6, 0.66, texture( uNoise, nfP.xy * 0.55 + nfP.z * 0.4 ).r ) * 0.7 );
+      float nfMoss = smoothstep( 0.55, 0.8, vRockN.y * 0.45 + nfNo.r * 0.62 + ( nfT.a - 0.5 ) * 0.3 - 0.14 ) * uRockMoss * uLook2.y;
       vec4 nfM = texture( uGroundTex, vec3( nfP.xz * 1.7, 5.0 ) );
       nfC = mix( nfC, vec3( 0.075, 0.105, 0.021 ) * nfM.rgb * 2.4, saturate( nfMoss ) );
       nfC *= mix( 0.62, 1.0, smoothstep( 0.0, 0.5, vData.x ) );
@@ -293,7 +298,7 @@ export function createRockMaterial(shared: SharedUniforms, ground: SurfaceArrays
       {
         vec3 d = vec3( 0.0 );
         d.zy += ( nfDx.xy * 2.0 - 1.0 ) * nfW.x; d.xz += ( nfDy.xy * 2.0 - 1.0 ) * nfW.y; d.xy += ( nfDz.xy * 2.0 - 1.0 ) * nfW.z;
-        normal = normalize( normal + mat3( viewMatrix ) * d * 1.1 );
+        normal = normalize( normal + mat3( viewMatrix ) * d * 1.9 );
       }`,
     roughness: "roughnessFactor = clamp( ( 0.95 - nfT.a * 0.22 ) * uLook2.x, 0.3, 1.0 );",
     afterLight: "reflectedLight.indirectDiffuse *= vData.x; reflectedLight.indirectSpecular *= 0.0; reflectedLight.directSpecular *= 0.6;",

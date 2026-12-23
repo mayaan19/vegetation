@@ -119,7 +119,7 @@ export interface Hooks {
 
 const FADE_VERTEX = /* glsl */ `
 {
-  float nfD = distance( cameraPosition.xz, NF_ORIGIN.xz );
+  float nfD = distance( cameraPosition, NF_ORIGIN );
   vNFFade = vec2( smoothstep( uFade.x, uFade.y, nfD ), 1.0 - smoothstep( uFade.z, uFade.w, nfD ) );
   if ( vNFFade.x <= 0.0 || vNFFade.y <= 0.0 ) gl_Position = vec4( 0.0, 0.0, 2.0, 1.0 );
 }`;
